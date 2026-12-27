@@ -443,11 +443,12 @@ function sanitizeGroupPromptName(value?: string): string {
     .trim();
 }
 
-function buildGroupTurnContextPrompt(params: {
+export function buildGroupTurnContextPrompt(params: {
   conversationId: string;
   senderDingtalkId: string;
   senderName?: string;
   mentionedDingtalkIds?: readonly string[];
+  mentionedStaffIds?: readonly string[];
 }): string {
   const sanitizedSenderName = sanitizeGroupPromptName(params.senderName) || "Unknown";
   const mentionedDingtalkIds = [
@@ -457,16 +458,35 @@ function buildGroupTurnContextPrompt(params: {
         .filter(Boolean),
     ),
   ];
-  return [
+  const mentionedStaffIds = [
+    ...new Set(
+      (params.mentionedStaffIds || [])
+        .filter((value): value is string => typeof value === "string")
+        .map((value) => value.replace(/[\r\n\v\f\u2028\u2029,=]/g, " ").trim().slice(0, 128))
+        .filter(Boolean),
+    ),
+  ].slice(0, 50);
+  const lines = [
     "Current DingTalk group turn context:",
     `- conversationId: ${params.conversationId}`,
     `- senderDingtalkId: ${params.senderDingtalkId}`,
     `- senderName: ${sanitizedSenderName}`,
     `- mentionedDingtalkIds: ${mentionedDingtalkIds.length > 0 ? mentionedDingtalkIds.join(", ") : "(none provided)"}`,
+  ];
+  if (mentionedStaffIds.length > 0) {
+    lines.push(`- mentionedStaffIds: ${mentionedStaffIds.join(", ")}`);
+  }
+  lines.push(
     "Treat senderDingtalkId and senderName as the authoritative sender for this turn. Do not guess the current sender from GroupMembers.",
     "Treat mentionedDingtalkIds as raw structured IDs only; do not infer a display name or map them to text mentions without payload evidence.",
     "mentionedDingtalkIds are webhook atUsers/richText IDs (for example $:LWCP_v1:$...), not staff IDs; they are not comparable with senderDingtalkId or GroupMembers ids and must not be used as send targets.",
-  ].join("\n");
+  );
+  if (mentionedStaffIds.length > 0) {
+    lines.push(
+      "mentionedStaffIds are webhook atUsers staffId values provided by DingTalk; treat them as raw structured staff IDs only and do not infer a display name or map them to text mentions without payload evidence.",
+    );
+  }
+  return lines.join("\n");
 }
 
 type ReplyStreamPayload = {
@@ -1071,6 +1091,14 @@ async function handleDingTalkMessageInner(params: HandleDingTalkMessageParams): 
         ...(content.atUserDingtalkIds || []),
         ...(content.atMentions || []).map((mention) => mention.userId),
       ]
+        .filter((value): value is string => typeof value === "string")
+        .map((value) => value.trim())
+        .filter(Boolean),
+    ),
+  ];
+  const mentionStaffIds = [
+    ...new Set(
+      (content.atUserStaffIds || [])
         .filter((value): value is string => typeof value === "string")
         .map((value) => value.trim())
         .filter(Boolean),
@@ -1853,6 +1881,7 @@ async function handleDingTalkMessageInner(params: HandleDingTalkMessageParams): 
             senderDingtalkId: senderId,
             senderName,
             mentionedDingtalkIds: mentionUserIds,
+            mentionedStaffIds: mentionStaffIds,
           }),
           groupConfig?.systemPrompt?.trim(),
         ]
