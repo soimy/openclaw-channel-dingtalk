@@ -462,7 +462,12 @@ export function buildGroupTurnContextPrompt(params: {
     ...new Set(
       (params.mentionedStaffIds || [])
         .filter((value): value is string => typeof value === "string")
-        .map((value) => value.replace(/[\r\n\v\f\u2028\u2029,=]/g, " ").trim().slice(0, 128))
+        .map((value) =>
+          value
+            .replace(/[\r\n\v\f\u2028\u2029,=]/g, " ")
+            .trim()
+            .slice(0, 128),
+        )
         .filter(Boolean),
     ),
   ].slice(0, 50);

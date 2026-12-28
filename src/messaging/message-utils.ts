@@ -599,7 +599,8 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
   const rawAtUserStaffIds = data.atUsers
     ?.map((u) => (typeof u?.staffId === "string" ? u.staffId.trim() : ""))
     .filter(Boolean);
-  const atUserStaffIds = rawAtUserStaffIds && rawAtUserStaffIds.length > 0 ? [...new Set(rawAtUserStaffIds)] : undefined;
+  const atUserStaffIds =
+    rawAtUserStaffIds && rawAtUserStaffIds.length > 0 ? [...new Set(rawAtUserStaffIds)] : undefined;
 
   const formatQuotedContent = (): QuotedInfo | null => {
     const textField = data.text;

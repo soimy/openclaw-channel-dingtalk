@@ -64,8 +64,9 @@ vi.mock("../../src/messaging/send-service", () => ({
 }));
 
 vi.mock("../../src/messaging/media-utils", async () => {
-  const actual =
-    await vi.importActual<typeof import("../../src/messaging/media-utils")>("../../src/messaging/media-utils");
+  const actual = await vi.importActual<typeof import("../../src/messaging/media-utils")>(
+    "../../src/messaging/media-utils",
+  );
   return {
     ...actual,
     prepareMediaInput: shared.prepareMediaInputMock,
@@ -114,13 +115,13 @@ vi.mock("../../src/messaging/quoted-file-service", () => ({
   resolveQuotedFile: shared.resolveQuotedFileMock,
 }));
 
+import { clearCardRunRegistryForTest } from "../../src/card/card-run-registry";
 import {
   downloadMedia,
   handleDingTalkMessage,
   resetProactivePermissionHintStateForTest,
 } from "../../src/gateway/inbound-handler";
 import * as messageContextStore from "../../src/messaging/message-context-store";
-import { clearCardRunRegistryForTest } from "../../src/card/card-run-registry";
 import { recordProactiveRiskObservation } from "../../src/messaging/proactive-risk-registry";
 import {
   clearTargetDirectoryStateCache,
@@ -357,9 +358,12 @@ describe("inbound-handler", () => {
         if (replyOptions?.disableBlockStreaming) {
           await dispatcherOptions.deliver({ text: "reasoning on正常" }, { kind: "final" });
         } else {
-          await dispatcherOptions.deliver({
-            text: "Reasoning:\n_用户再次要求分步思考后回答\"reasoning on正常\"。系统标注 `Reasoning ON`，需要显式输出内部推理。_",
-          }, { kind: "block" });
+          await dispatcherOptions.deliver(
+            {
+              text: 'Reasoning:\n_用户再次要求分步思考后回答"reasoning on正常"。系统标注 `Reasoning ON`，需要显式输出内部推理。_',
+            },
+            { kind: "block" },
+          );
         }
         return { queuedFinal: false };
       });
@@ -398,7 +402,9 @@ describe("inbound-handler", () => {
       },
     } as any);
 
-    expect(shared.sendMessageMock.mock.calls.map((call: any[]) => call[2])).toEqual(["reasoning on正常"]);
+    expect(shared.sendMessageMock.mock.calls.map((call: any[]) => call[2])).toEqual([
+      "reasoning on正常",
+    ]);
   });
   it("reuses the cached session reasoning level when session updatedAt is unchanged", async () => {
     const runtime = buildRuntime();
@@ -516,7 +522,9 @@ describe("inbound-handler", () => {
 
     const debugLogs = log.debug.mock.calls.map((args: unknown[]) => String(args[0]));
     expect(
-      debugLogs.some((entry) => entry.includes("[DingTalk][Session] Failed to read session reasoning level")),
+      debugLogs.some((entry) =>
+        entry.includes("[DingTalk][Session] Failed to read session reasoning level"),
+      ),
     ).toBe(true);
   });
   it("does not update the main-session last route for group inbound messages", async () => {
@@ -878,6 +886,54 @@ describe("inbound-handler", () => {
         GroupSystemPrompt: expect.stringContaining("not staff IDs"),
       }),
     );
+    const finalizedPrompt =
+      runtime.channel.reply.finalizeInboundContext.mock.calls[0]?.[0]?.GroupSystemPrompt;
+    expect(finalizedPrompt).not.toContain("mentionedStaffIds");
+  });
+
+  it("injects sanitized mentionedStaffIds into GroupSystemPrompt when atUserStaffIds are present", async () => {
+    const runtime = buildRuntime();
+    shared.getRuntimeMock.mockReturnValueOnce(runtime);
+    const extraIds = Array.from({ length: 55 }, (_, i) => `staff_${i}`);
+    shared.extractMessageContentMock.mockReturnValueOnce({
+      text: "hello group",
+      messageType: "text",
+      atUserDingtalkIds: ["$:user_a"],
+      atUserStaffIds: ["staff_dup", "staff_dup", "staff,bad\nline", "   ", ...extraIds],
+      atMentions: [],
+    });
+
+    await handleDingTalkMessage({
+      cfg: {},
+      accountId: "main",
+      sessionWebhook: "https://session.webhook",
+      log: undefined,
+      dingtalkConfig: { groupPolicy: "open", messageType: "markdown", ackReaction: "" } as any,
+      data: {
+        msgId: "m_group_staff_ctx",
+        msgtype: "text",
+        text: { content: "hello group" },
+        conversationType: "2",
+        conversationId: "cid_group_staff_ctx",
+        conversationTitle: "Dev Group",
+        senderId: "raw_sender_1",
+        senderStaffId: "staff_sender_1",
+        senderNick: "Alice",
+        chatbotUserId: "bot_1",
+        sessionWebhook: "https://session.webhook",
+        createAt: Date.now(),
+      },
+    } as any);
+
+    const finalizedPrompt: string =
+      runtime.channel.reply.finalizeInboundContext.mock.calls[0]?.[0]?.GroupSystemPrompt ?? "";
+    expect(finalizedPrompt).toContain("- mentionedStaffIds: staff_dup, staff bad line, staff_0");
+    expect(finalizedPrompt).toContain("webhook atUsers staffId values provided by DingTalk");
+    const staffLine =
+      finalizedPrompt.split("\n").find((l: string) => l.startsWith("- mentionedStaffIds:")) ?? "";
+    const staffList = staffLine.replace("- mentionedStaffIds: ", "").split(", ");
+    expect(staffList).toHaveLength(50);
+    expect(staffList).not.toContain("staff_54");
   });
   it("acquires session lock with the resolved sessionKey", async () => {
     await handleDingTalkMessage({
@@ -1257,7 +1313,7 @@ describe("inbound-handler", () => {
       await handleDingTalkMessage({
         cfg: {},
         accountId: "main",
-        sessionWebhook: "",          // 无 webhook
+        sessionWebhook: "", // 无 webhook
         log: undefined,
         dingtalkConfig: { dmPolicy: "open" } as any,
         data: { ...baseData, sessionWebhook: "" },
