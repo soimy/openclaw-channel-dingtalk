@@ -2,6 +2,10 @@ import { describe, expect, it } from "vitest";
 import packageJson from "../../package.json";
 
 describe("npm runtime package contract", () => {
+  it("preserves channel policies when doctor discovers the package without loading setup", () => {
+    expect(packageJson.openclaw.setupFeatures.configPromotion).toBe("preserve-root");
+  });
+
   it("publishes compiled runtime output for OpenClaw 2026.5.4 installs", () => {
     expect(packageJson.main).toBe("./dist/index.js");
     expect(packageJson.types).toBe("./dist/index.d.ts");

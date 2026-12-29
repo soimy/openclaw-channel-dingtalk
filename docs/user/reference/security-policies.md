@@ -20,6 +20,12 @@
 
 表中列出的是频道级默认值。多账号配置中，`channels.dingtalk.accounts.<id>` 逐项继承频道的 `dmPolicy` 和 `groupPolicy`。例如，频道要求私聊配对，某个账号只设置了 `groupPolicy: "disabled"`，该账号的私聊仍需配对。
 
+配置向导为新账号预选频道的私聊和群聊策略。接受预选值会保留继承关系，之后修改频道策略仍会生效。已有的账号级策略继续以该账号的设置为准。
+
+多账号模式下，向导只修改所选账号的策略。编辑默认账号时，向导会更新对应的账号条目（通常是 `accounts.default`），其他账号的权限不变。仅使用顶层凭据的单账号配置仍写入频道顶层。
+
+通过向导或 `openclaw channels add` 新增账号条目时，请提供该机器人的 Client ID 和 Client Secret。仅修改显示名不会新建账号或启用已停用的账号。编辑已有账号时，请使用配置中的原始账号 ID。
+
 升级时请检查账号配置中是否已写入 `"open"`。显式填写的值会覆盖频道策略。要恢复继承，请删除对应的账号级字段，并确认频道级策略符合预期。两级都未设置时，该项默认为 `open`。
 
 > **升级注意（破坏性变更）**：`gatewayCapabilities.tools.docs` / `tools.proactiveSend` 的默认值由 `true` 改为 `false`。升级后如需继续使用 docs 或主动发送 RPC，必须显式开启对应开关；`dingtalk-connector.status` 与 `probe` 不受影响。

@@ -2,12 +2,6 @@ import { readFileSync } from "node:fs";
 import type { OpenClawConfig, WizardPrompter } from "openclaw/plugin-sdk/setup";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("openclaw/plugin-sdk/setup", () => ({
-    DEFAULT_ACCOUNT_ID: "default",
-    normalizeAccountId: (value: string) => value.trim() || "default",
-    formatDocsLink: (path: string) => `https://docs.example${path}`,
-}));
-
 const mockBeginDeviceRegistration = vi.fn();
 
 vi.mock("../../src/platform/device-registration", () => ({

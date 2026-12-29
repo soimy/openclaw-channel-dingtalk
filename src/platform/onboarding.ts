@@ -6,7 +6,13 @@ import type {
   WizardPrompter,
 } from "openclaw/plugin-sdk/setup";
 import { DEFAULT_ACCOUNT_ID, formatDocsLink, normalizeAccountId } from "openclaw/plugin-sdk/setup";
-import { listDingTalkAccountIds, resolveDingTalkAccount } from "./config.js";
+import pluginManifest from "../../openclaw.plugin.json";
+import {
+  assertDingTalkAccountIds,
+  listDingTalkAccountIds,
+  resolveDingTalkAccount,
+  resolveDingTalkDefaultAccountId,
+} from "./config.js";
 import { beginDeviceRegistration, RegistrationError } from "./device-registration.js";
 import {
   hasConfiguredSecretInput,
@@ -17,39 +23,43 @@ import type { DingTalkConfig, DingTalkChannelConfig } from "./types.js";
 
 const channel = "dingtalk" as const;
 
+// The host normalizes CLI and optional wizard name targets again before writing.
+const SETUP_ACCOUNT_ID = Symbol("dingtalkSetupAccountId");
+const wizardSelections = new WeakMap<object, string>();
+
 type DingTalkSetupInput = ChannelSetupInput & {
   password?: string;
+  [SETUP_ACCOUNT_ID]?: string;
 };
 
-function isConfigured(account: DingTalkConfig): boolean {
+function isConfigured(account: Partial<DingTalkConfig>): boolean {
   return Boolean(account.clientId && hasConfiguredSecretInput(account.clientSecret));
 }
 
-function applyAccountNameToChannelSection(params: {
-  cfg: OpenClawConfig;
-  channelKey: string;
-  accountId: string;
-  name?: string;
-}): OpenClawConfig {
-  const { cfg, channelKey, name } = params;
-  if (!name) {
-    return cfg;
+function resolveSetupAccountId(cfg: OpenClawConfig, accountId?: string): string {
+  if (accountId == null) {
+    return resolveDingTalkDefaultAccountId(cfg);
   }
-  const base = cfg.channels?.[channelKey] as DingTalkChannelConfig | undefined;
-  return {
-    ...cfg,
-    channels: {
-      ...cfg.channels,
-      [channelKey]: { ...base, name },
-    },
-  };
+  const base = cfg.channels?.dingtalk as DingTalkChannelConfig | undefined;
+  assertDingTalkAccountIds(base, accountId);
+  const accounts = base?.accounts ?? {};
+  if (Object.hasOwn(accounts, accountId)) {
+    return accountId;
+  }
+  const normalized = normalizeAccountId(accountId);
+  if (
+    normalized !== accountId &&
+    (normalized === DEFAULT_ACCOUNT_ID || Object.hasOwn(accounts, normalized))
+  ) {
+    throw new Error(`[DingTalk] Use the exact account ID ${JSON.stringify(normalized)}`);
+  }
+  return normalized;
 }
 
 async function promptDingTalkAccountId(options: {
   cfg: OpenClawConfig;
   prompter: WizardPrompter;
   label: string;
-  currentId: string;
   listAccountIds: (cfg: OpenClawConfig) => string[];
   defaultAccountId: string;
 }): Promise<string> {
@@ -76,7 +86,7 @@ async function promptDingTalkAccountId(options: {
   }
 
   if (action === "existing") {
-    const selected = await options.prompter.select({
+    return options.prompter.select({
       message: `Select existing ${options.label} account`,
       options: namedIds.map((accountId) => ({
         label: accountId,
@@ -84,7 +94,6 @@ async function promptDingTalkAccountId(options: {
       })),
       initialValue: namedIds[0],
     });
-    return normalizeAccountId(String(selected));
   }
 
   while (true) {
@@ -94,14 +103,14 @@ async function promptDingTalkAccountId(options: {
       initialValue: "",
     });
     const normalized = normalizeAccountId(String(raw));
-    if (!normalized || normalized === options.defaultAccountId) {
+    if (!normalized || normalized === DEFAULT_ACCOUNT_ID) {
       await options.prompter.note(
         "Enter a non-default account ID, for example: work",
         "DingTalk account",
       );
       continue;
     }
-    if (existingIds.includes(normalized)) {
+    if (existingIds.some((id) => id.trim().toLowerCase() === normalized)) {
       await options.prompter.note(
         `Account "${normalized}" already exists. Choose Modify existing named account to edit it.`,
         "DingTalk account",
@@ -262,23 +271,38 @@ async function promptCardAdvancedConfig(params: {
   };
 }
 
+function initialDefaultAccountSettings(base: DingTalkChannelConfig) {
+  // Only fields with account schema defaults can mask the original bot's settings.
+  const fields =
+    pluginManifest.channelConfigs.dingtalk.schema.properties.accounts.additionalProperties
+      .properties;
+  return Object.fromEntries(
+    Object.entries(base).filter(([key, value]) => {
+      const field = fields[key as keyof typeof fields];
+      return field && "default" in field && value !== undefined && value !== field.default;
+    }),
+  );
+}
+
 function applyAccountConfig(params: {
   cfg: OpenClawConfig;
   accountId: string;
   input: Partial<DingTalkConfig>;
 }): OpenClawConfig {
   const { cfg, accountId, input } = params;
-  const useDefault = accountId === DEFAULT_ACCOUNT_ID;
-
-  const namedConfig = applyAccountNameToChannelSection({
-    cfg,
-    channelKey: "dingtalk",
-    accountId,
-    name: input.name,
-  });
-  const base = namedConfig.channels?.dingtalk as DingTalkChannelConfig | undefined;
+  const base = cfg.channels?.dingtalk as DingTalkChannelConfig | undefined;
+  assertDingTalkAccountIds(base, accountId);
+  const accounts = base?.accounts ?? {};
+  const hasAccounts = Object.keys(accounts).length > 0;
+  const useRoot = accountId === DEFAULT_ACCOUNT_ID && !hasAccounts;
+  const existingAccount = Object.hasOwn(accounts, accountId) ? accounts[accountId] : undefined;
+  if (!useRoot && !existingAccount && !isConfigured(input)) {
+    throw new Error("[DingTalk] A new account requires its own Client ID and Client Secret");
+  }
 
   const payload: Partial<DingTalkConfig> = {
+    ...(input.name ? { name: input.name } : {}),
+    ...(input.enabled ? { enabled: true } : {}),
     ...(input.clientId ? { clientId: input.clientId } : {}),
     ...(input.clientSecret ? { clientSecret: input.clientSecret } : {}),
     ...(input.dmPolicy ? { dmPolicy: input.dmPolicy } : {}),
@@ -309,39 +333,45 @@ function applyAccountConfig(params: {
     ...(typeof input.journalTTLDays === "number" ? { journalTTLDays: input.journalTTLDays } : {}),
   };
 
-  if (useDefault) {
+  if (useRoot) {
     return {
-      ...namedConfig,
+      ...cfg,
       channels: {
-        ...namedConfig.channels,
-        dingtalk: {
-          ...base,
-          enabled: true,
-          ...payload,
-        },
+        ...cfg.channels,
+        dingtalk: { ...base, ...payload },
       },
     };
   }
 
-  const accounts = (base as { accounts?: Record<string, unknown> }).accounts ?? {};
-  const existingAccount =
-    (base as { accounts?: Record<string, Record<string, unknown>> }).accounts?.[accountId] ?? {};
+  // Accepting an inherited value must not pin it if the channel policy changes later.
+  if (existingAccount?.dmPolicy === undefined && payload.dmPolicy === (base?.dmPolicy ?? "open")) {
+    delete payload.dmPolicy;
+  }
+  if (
+    existingAccount?.groupPolicy === undefined &&
+    payload.groupPolicy === (base?.groupPolicy ?? "open")
+  ) {
+    delete payload.groupPolicy;
+  }
 
+  const nextAccounts = { ...accounts, [accountId]: { ...existingAccount, ...payload } };
+  // Once accounts exist, the gateway enumerates only keys in this map.
+  if (
+    !accounts.default &&
+    (!hasAccounts || accountId === DEFAULT_ACCOUNT_ID) &&
+    base &&
+    isConfigured(base)
+  ) {
+    nextAccounts.default = { ...initialDefaultAccountSettings(base), ...nextAccounts.default };
+  }
   return {
-    ...namedConfig,
+    ...cfg,
     channels: {
-      ...namedConfig.channels,
+      ...cfg.channels,
       dingtalk: {
         ...base,
-        enabled: base?.enabled ?? true,
-        accounts: {
-          ...accounts,
-          [accountId]: {
-            ...existingAccount,
-            enabled: true,
-            ...payload,
-          },
-        },
+        ...(input.enabled ? { enabled: base?.enabled ?? true } : {}),
+        accounts: nextAccounts,
       },
     },
   };
@@ -352,16 +382,23 @@ function applyGenericSetupInput(params: {
   accountId: string;
   input: DingTalkSetupInput;
 }): OpenClawConfig {
+  const accountId = params.input[SETUP_ACCOUNT_ID] ?? params.accountId;
+  if (accountId !== params.accountId && normalizeAccountId(accountId) !== params.accountId) {
+    throw new Error("[DingTalk] The prepared account does not match the setup target");
+  }
+  const clientId = typeof params.input.token === "string" ? params.input.token.trim() : undefined;
+  const clientSecret =
+    typeof params.input.password === "string"
+      ? parseSecretInputString(params.input.password)
+      : undefined;
   return applyAccountConfig({
     cfg: params.cfg,
-    accountId: params.accountId,
+    accountId,
     input: {
+      enabled: Boolean(clientId || clientSecret),
       name: params.input.name,
-      clientId: typeof params.input.token === "string" ? params.input.token.trim() : undefined,
-      clientSecret:
-        typeof params.input.password === "string"
-          ? parseSecretInputString(params.input.password)
-          : undefined,
+      clientId,
+      clientSecret,
     },
   });
 }
@@ -373,6 +410,7 @@ async function configureDingTalkAccount(params: {
 }): Promise<OpenClawConfig> {
   const { cfg, accountId, prompter } = params;
   const resolved = resolveDingTalkAccount(cfg, accountId);
+  const base = cfg.channels?.dingtalk as DingTalkChannelConfig | undefined;
 
   // ── Credential acquisition: auto-register or manual ────────────────────
   const hasExistingCredentials = Boolean(
@@ -480,7 +518,7 @@ async function configureDingTalkAccount(params: {
       { label: "Pairing - allowFrom or OpenClaw pairing approval", value: "pairing" },
       { label: "Allowlist - only manually allowed users", value: "allowlist" },
     ],
-    initialValue: resolved.dmPolicy ?? "open",
+    initialValue: resolved.dmPolicy ?? base?.dmPolicy ?? "open",
   })) as "open" | "pairing" | "allowlist";
 
   if (dmPolicyValue === "allowlist") {
@@ -494,7 +532,7 @@ async function configureDingTalkAccount(params: {
       { label: "Allowlist - only manually configured groups", value: "allowlist" },
       { label: "Disabled - block all group messages", value: "disabled" },
     ],
-    initialValue: resolved.groupPolicy ?? "open",
+    initialValue: resolved.groupPolicy ?? base?.groupPolicy ?? "open",
   })) as "open" | "allowlist" | "disabled";
 
   if (groupPolicyValue === "allowlist") {
@@ -528,6 +566,7 @@ async function configureDingTalkAccount(params: {
     cfg,
     accountId,
     input: {
+      enabled: true,
       clientId: String(clientId).trim(),
       clientSecret: parseSecretInputString(clientSecret),
       dmPolicy: dmPolicyValue,
@@ -536,14 +575,39 @@ async function configureDingTalkAccount(params: {
       ...cardAdvanced,
     },
   });
+  // The wizard restores the channel wrapper but retains this exact accounts map.
+  const accounts = (nextCfg.channels?.dingtalk as DingTalkChannelConfig | undefined)?.accounts;
+  if (accounts) {
+    wizardSelections.set(accounts, accountId);
+  }
   await noteDingTalkSetupComplete(prompter);
   return nextCfg;
 }
 
 export const dingtalkSetupAdapter: ChannelSetupAdapter = {
-  resolveAccountId: ({ accountId }) => normalizeAccountId(accountId ?? DEFAULT_ACCOUNT_ID),
-  applyAccountName: ({ cfg, accountId, name }) =>
-    applyAccountNameToChannelSection({ cfg, channelKey: channel, accountId, name }),
+  configPromotion: "preserve-root",
+  resolveAccountId: ({ cfg, accountId }) => resolveSetupAccountId(cfg, accountId),
+  prepareAccountConfigInput: ({ accountId, input }) => ({
+    ...input,
+    [SETUP_ACCOUNT_ID]: accountId,
+  }),
+  applyAccountName: ({ cfg, accountId, name }) => {
+    if (!name) {
+      return cfg;
+    }
+    const accounts = (cfg.channels?.dingtalk as DingTalkChannelConfig | undefined)?.accounts;
+    const selected = accounts && wizardSelections.get(accounts);
+    if (selected && normalizeAccountId(selected) === accountId) {
+      accountId = selected;
+    } else if (
+      Object.keys(accounts ?? {}).some(
+        (id) => id !== accountId && normalizeAccountId(id) === accountId,
+      )
+    ) {
+      throw new Error("[DingTalk] Cannot rename an ambiguous account");
+    }
+    return applyAccountConfig({ cfg, accountId, input: { name } });
+  },
   applyAccountConfig: ({ cfg, accountId, input }) =>
     applyGenericSetupInput({
       cfg,
@@ -580,17 +644,16 @@ export const dingtalkSetupWizard: ChannelSetupWizard = {
     listAccountIds,
     defaultAccountId,
   }) => {
-    const resolvedAccountId = accountOverride
-      ? normalizeAccountId(accountOverride)
-      : defaultAccountId;
-    if (!shouldPromptAccountIds || accountOverride) {
-      return resolvedAccountId;
+    if (accountOverride != null) {
+      return resolveSetupAccountId(cfg, accountOverride);
+    }
+    if (!shouldPromptAccountIds) {
+      return defaultAccountId;
     }
     return await promptDingTalkAccountId({
       cfg,
       prompter,
       label: "DingTalk",
-      currentId: resolvedAccountId,
       listAccountIds,
       defaultAccountId,
     });

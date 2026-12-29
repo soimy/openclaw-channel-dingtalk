@@ -115,6 +115,9 @@
     "channels": [
       "dingtalk"
     ],
+    "setupFeatures": {
+      "configPromotion": "preserve-root"
+    },
     "installDependencies": true,
     "channel": {
       "id": "dingtalk",
