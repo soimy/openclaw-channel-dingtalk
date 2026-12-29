@@ -443,12 +443,54 @@ function sanitizeGroupPromptName(value?: string): string {
     .trim();
 }
 
+const MAX_MENTIONED_STAFF_ID_LENGTH = 128;
+const MAX_MENTIONED_USERS_IN_PROMPT = 50;
+// Reject ASCII control chars and Unicode line separators without mutating identifiers.
+function hasControlOrLineSeparator(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || code === 0x2028 || code === 0x2029) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeValidStaffId(value: unknown): string | undefined {
+  if (typeof value !== "string" || hasControlOrLineSeparator(value)) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_MENTIONED_STAFF_ID_LENGTH) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function normalizeValidDingtalkId(value: unknown): string | undefined {
+  if (typeof value !== "string" || hasControlOrLineSeparator(value)) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+export interface GroupMentionedUser {
+  dingtalkId?: string;
+  staffId?: string;
+  mentionName?: string;
+}
+
 export function buildGroupTurnContextPrompt(params: {
   conversationId: string;
   senderDingtalkId: string;
   senderName?: string;
   mentionedDingtalkIds?: readonly string[];
   mentionedStaffIds?: readonly string[];
+  mentionedUsers?: readonly GroupMentionedUser[];
 }): string {
   const sanitizedSenderName = sanitizeGroupPromptName(params.senderName) || "Unknown";
   const mentionedDingtalkIds = [
@@ -458,19 +500,42 @@ export function buildGroupTurnContextPrompt(params: {
         .filter(Boolean),
     ),
   ];
+  const structuredUsersSeen = new Set<string>();
+  const structuredUsers: GroupMentionedUser[] = [];
+  for (const entry of params.mentionedUsers || []) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const dingtalkId = normalizeValidDingtalkId(entry.dingtalkId);
+    const staffId = normalizeValidStaffId(entry.staffId);
+    const mentionName = sanitizeGroupPromptName(entry.mentionName) || undefined;
+    if (!dingtalkId && !staffId) {
+      continue;
+    }
+    const normalized: GroupMentionedUser = {
+      ...(dingtalkId ? { dingtalkId } : {}),
+      ...(staffId ? { staffId } : {}),
+      ...(mentionName ? { mentionName } : {}),
+    };
+    const key = JSON.stringify([dingtalkId ?? "", staffId ?? "", mentionName ?? ""]);
+    if (structuredUsersSeen.has(key)) {
+      continue;
+    }
+    structuredUsersSeen.add(key);
+    structuredUsers.push(normalized);
+    if (structuredUsers.length >= MAX_MENTIONED_USERS_IN_PROMPT) {
+      break;
+    }
+  }
+  const hasStructuredStaffId = structuredUsers.some((entry) => Boolean(entry.staffId));
   const mentionedStaffIds = [
     ...new Set(
       (params.mentionedStaffIds || [])
-        .filter((value): value is string => typeof value === "string")
-        .map((value) =>
-          value
-            .replace(/[\r\n\v\f\u2028\u2029,=]/g, " ")
-            .trim()
-            .slice(0, 128),
-        )
-        .filter(Boolean),
+        .map((value) => normalizeValidStaffId(value))
+        .filter((value): value is string => Boolean(value)),
     ),
-  ].slice(0, 50);
+  ].slice(0, MAX_MENTIONED_USERS_IN_PROMPT);
+
   const lines = [
     "Current DingTalk group turn context:",
     `- conversationId: ${params.conversationId}`,
@@ -478,17 +543,23 @@ export function buildGroupTurnContextPrompt(params: {
     `- senderName: ${sanitizedSenderName}`,
     `- mentionedDingtalkIds: ${mentionedDingtalkIds.length > 0 ? mentionedDingtalkIds.join(", ") : "(none provided)"}`,
   ];
-  if (mentionedStaffIds.length > 0) {
-    lines.push(`- mentionedStaffIds: ${mentionedStaffIds.join(", ")}`);
+  if (hasStructuredStaffId) {
+    lines.push(`- mentionedUsers: ${JSON.stringify(structuredUsers)}`);
+  } else if (mentionedStaffIds.length > 0) {
+    lines.push(`- mentionedStaffIds: ${JSON.stringify(mentionedStaffIds)}`);
   }
   lines.push(
     "Treat senderDingtalkId and senderName as the authoritative sender for this turn. Do not guess the current sender from GroupMembers.",
     "Treat mentionedDingtalkIds as raw structured IDs only; do not infer a display name or map them to text mentions without payload evidence.",
     "mentionedDingtalkIds are webhook atUsers/richText IDs (for example $:LWCP_v1:$...), not staff IDs; they are not comparable with senderDingtalkId or GroupMembers ids and must not be used as send targets.",
   );
-  if (mentionedStaffIds.length > 0) {
+  if (hasStructuredStaffId) {
     lines.push(
-      "mentionedStaffIds are webhook atUsers staffId values provided by DingTalk; treat them as raw structured staff IDs only and do not infer a display name or map them to text mentions without payload evidence.",
+      "mentionedUsers preserves per-record DingTalk atUsers pairings as JSON; treat dingtalkId and staffId as raw structured identifiers, only use mentionName when explicitly present, and never guess display names or staffId bindings when omitted.",
+    );
+  } else if (mentionedStaffIds.length > 0) {
+    lines.push(
+      "mentionedStaffIds are webhook atUsers staffId values provided by DingTalk as JSON; treat them as raw structured staff IDs only and do not infer a display name or map them to text mentions without payload evidence.",
     );
   }
   return lines.join("\n");
@@ -1109,6 +1180,38 @@ async function handleDingTalkMessageInner(params: HandleDingTalkMessageParams): 
         .filter(Boolean),
     ),
   ];
+  const richTextMentionNamesByUserId = new Map<string, Set<string>>();
+  for (const mention of content.atMentions || []) {
+    const uid = typeof mention.userId === "string" ? mention.userId.trim() : "";
+    const name = sanitizeGroupPromptName(mention.name);
+    if (!uid || !name) {
+      continue;
+    }
+    const names = richTextMentionNamesByUserId.get(uid) || new Set<string>();
+    names.add(name);
+    richTextMentionNamesByUserId.set(uid, names);
+  }
+  const identityDingtalkIdCounts = new Map<string, number>();
+  for (const entry of content.atUserIdentities || []) {
+    const dtId = typeof entry.dingtalkId === "string" ? entry.dingtalkId.trim() : "";
+    if (dtId) {
+      identityDingtalkIdCounts.set(dtId, (identityDingtalkIdCounts.get(dtId) || 0) + 1);
+    }
+  }
+  const mentionedUsers: GroupMentionedUser[] = (content.atUserIdentities || []).map((entry) => {
+    const dingtalkId = typeof entry.dingtalkId === "string" ? entry.dingtalkId.trim() : "";
+    const staffId = typeof entry.staffId === "string" ? entry.staffId.trim() : "";
+    const uniqueNames =
+      dingtalkId && identityDingtalkIdCounts.get(dingtalkId) === 1
+        ? richTextMentionNamesByUserId.get(dingtalkId)
+        : undefined;
+    const mentionName = uniqueNames && uniqueNames.size === 1 ? [...uniqueNames][0] : undefined;
+    return {
+      ...(dingtalkId ? { dingtalkId } : {}),
+      ...(staffId ? { staffId } : {}),
+      ...(mentionName ? { mentionName } : {}),
+    };
+  });
   // Decide control-message bypasses once from the user-authored text.  Reusing
   // the result below keeps /stop out of the FIFO queue without calling the SDK
   // classifier a second time after attachment/OCR enrichment.
@@ -1887,6 +1990,7 @@ async function handleDingTalkMessageInner(params: HandleDingTalkMessageParams): 
             senderName,
             mentionedDingtalkIds: mentionUserIds,
             mentionedStaffIds: mentionStaffIds,
+            mentionedUsers,
           }),
           groupConfig?.systemPrompt?.trim(),
         ]

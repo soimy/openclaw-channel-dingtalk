@@ -12,13 +12,14 @@ function makeGroupMessage(overrides: Partial<DingTalkInboundMessage> = {}): Ding
     senderId: "sender_dt_1",
     senderNick: "Alice",
     chatbotUserId: "bot_1",
+    sessionWebhook: "https://oapi.dingtalk.com/robot/sendBySession?session=test",
     text: { content: "@Bob please check" },
     ...overrides,
   };
 }
 
 describe("atUsers staffId extraction (#580)", () => {
-  it("extracts trimmed, deduplicated staffIds from data.atUsers on text messages", () => {
+  it("extracts trimmed, deduplicated staffIds and per-record pairings from data.atUsers on text messages", () => {
     const content = extractMessageContent(
       makeGroupMessage({
         atUsers: [
@@ -39,6 +40,13 @@ describe("atUsers staffId extraction (#580)", () => {
       "$:LWCP_v1:$nostaff",
     ]);
     expect(content.atUserStaffIds).toEqual(["staff_bob_01", "staff_carol_02"]);
+    expect(content.atUserIdentities).toEqual([
+      { dingtalkId: "$:LWCP_v1:$bot" },
+      { dingtalkId: "$:LWCP_v1:$bob", staffId: "staff_bob_01" },
+      { dingtalkId: "$:LWCP_v1:$bob2", staffId: "staff_bob_01" },
+      { dingtalkId: "$:LWCP_v1:$carol", staffId: "staff_carol_02" },
+      { dingtalkId: "$:LWCP_v1:$nostaff" },
+    ]);
   });
 
   it("omits atUserStaffIds own property when atUsers has no staffId", () => {
@@ -49,6 +57,7 @@ describe("atUsers staffId extraction (#580)", () => {
     );
 
     expect(content.atUserDingtalkIds).toEqual(["$:LWCP_v1:$bob"]);
+    expect(content.atUserIdentities).toEqual([{ dingtalkId: "$:LWCP_v1:$bob" }]);
     expect("atUserStaffIds" in content).toBe(false);
   });
 
@@ -63,20 +72,31 @@ describe("atUsers staffId extraction (#580)", () => {
     );
 
     expect(content.atUserStaffIds).toEqual(["staff_ok"]);
+    expect(content.atUserIdentities).toEqual([
+      { dingtalkId: "$:LWCP_v1:$bad" },
+      { dingtalkId: "$:LWCP_v1:$good", staffId: "staff_ok" },
+    ]);
   });
 
-  it("extracts atUserStaffIds on richText messages as well", () => {
+  it("extracts atUserStaffIds, atUserIdentities, and atMentions on richText messages", () => {
     const content = extractMessageContent(
       makeGroupMessage({
         msgtype: "richText",
         text: undefined,
         atUsers: [{ dingtalkId: "$:LWCP_v1:$bob", staffId: "staff_bob_01" }],
         content: {
-          richText: [{ text: "hello " }, { atName: "Bob", atUserId: "$:LWCP_v1:$bob" }],
+          richText: [
+            { type: "text", text: "hello " },
+            { type: "at", atName: "Bob", atUserId: "$:LWCP_v1:$bob" },
+          ],
         },
       }),
     );
 
     expect(content.atUserStaffIds).toEqual(["staff_bob_01"]);
+    expect(content.atUserIdentities).toEqual([
+      { dingtalkId: "$:LWCP_v1:$bob", staffId: "staff_bob_01" },
+    ]);
+    expect(content.atMentions).toEqual([{ name: "Bob", userId: "$:LWCP_v1:$bob" }]);
   });
 });

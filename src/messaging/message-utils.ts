@@ -596,11 +596,37 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
   // 提取通过 @picker 选中的真实用户的 dingtalkId
   // 这些是真实钉钉用户，不包含 agent 名（如 @frontend）
   const atUserDingtalkIds = data.atUsers?.map((u) => u.dingtalkId).filter(Boolean);
-  const rawAtUserStaffIds = data.atUsers
-    ?.map((u) => (typeof u?.staffId === "string" ? u.staffId.trim() : ""))
-    .filter(Boolean);
-  const atUserStaffIds =
-    rawAtUserStaffIds && rawAtUserStaffIds.length > 0 ? [...new Set(rawAtUserStaffIds)] : undefined;
+  const hasControlOrLineSeparator = (raw: string): boolean => {
+    for (let i = 0; i < raw.length; i += 1) {
+      const code = raw.charCodeAt(i);
+      if (code <= 0x1f || code === 0x7f || code === 0x2028 || code === 0x2029) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const atUserIdentitiesSeen = new Set<string>();
+  const rawAtUserIdentities: Array<{ dingtalkId: string; staffId?: string }> = [];
+  for (const u of data.atUsers || []) {
+    const dingtalkId = typeof u?.dingtalkId === "string" ? u.dingtalkId.trim() : "";
+    if (!dingtalkId) {
+      continue;
+    }
+    const rawStaffId = typeof u?.staffId === "string" ? u.staffId : "";
+    const trimmedStaffId = hasControlOrLineSeparator(rawStaffId) ? "" : rawStaffId.trim();
+    const staffId = trimmedStaffId.length > 0 && trimmedStaffId.length <= 128 ? trimmedStaffId : "";
+    const pairKey = `${dingtalkId}\0${staffId}`;
+    if (atUserIdentitiesSeen.has(pairKey)) {
+      continue;
+    }
+    atUserIdentitiesSeen.add(pairKey);
+    rawAtUserIdentities.push(staffId ? { dingtalkId, staffId } : { dingtalkId });
+  }
+  const atUserIdentities = rawAtUserIdentities.length > 0 ? rawAtUserIdentities : undefined;
+  const rawAtUserStaffIds = rawAtUserIdentities
+    .map((entry) => entry.staffId)
+    .filter((value): value is string => Boolean(value));
+  const atUserStaffIds = rawAtUserStaffIds.length > 0 ? [...new Set(rawAtUserStaffIds)] : undefined;
 
   const formatQuotedContent = (): QuotedInfo | null => {
     const textField = data.text;
@@ -727,6 +753,7 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
       atMentions,
       atUserDingtalkIds,
       ...(atUserStaffIds ? { atUserStaffIds } : {}),
+      ...(atUserIdentities ? { atUserIdentities } : {}),
     };
   }
 
@@ -767,6 +794,7 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
       atMentions,
       atUserDingtalkIds,
       ...(atUserStaffIds ? { atUserStaffIds } : {}),
+      ...(atUserIdentities ? { atUserIdentities } : {}),
     };
   }
 
@@ -779,6 +807,7 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
       atMentions,
       atUserDingtalkIds,
       ...(atUserStaffIds ? { atUserStaffIds } : {}),
+      ...(atUserIdentities ? { atUserIdentities } : {}),
     };
   }
 
@@ -791,6 +820,7 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
       atMentions,
       atUserDingtalkIds,
       ...(atUserStaffIds ? { atUserStaffIds } : {}),
+      ...(atUserIdentities ? { atUserIdentities } : {}),
     };
   }
 
@@ -803,6 +833,7 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
       atMentions,
       atUserDingtalkIds,
       ...(atUserStaffIds ? { atUserStaffIds } : {}),
+      ...(atUserIdentities ? { atUserIdentities } : {}),
     };
   }
 
@@ -815,6 +846,7 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
       atMentions,
       atUserDingtalkIds,
       ...(atUserStaffIds ? { atUserStaffIds } : {}),
+      ...(atUserIdentities ? { atUserIdentities } : {}),
     };
   }
 
@@ -828,6 +860,7 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
       atMentions,
       atUserDingtalkIds,
       ...(atUserStaffIds ? { atUserStaffIds } : {}),
+      ...(atUserIdentities ? { atUserIdentities } : {}),
     };
   }
 
@@ -843,6 +876,7 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
         atMentions,
         atUserDingtalkIds,
         ...(atUserStaffIds ? { atUserStaffIds } : {}),
+        ...(atUserIdentities ? { atUserIdentities } : {}),
       };
     }
     return {
@@ -852,6 +886,7 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
       atMentions,
       atUserDingtalkIds,
       ...(atUserStaffIds ? { atUserStaffIds } : {}),
+      ...(atUserIdentities ? { atUserIdentities } : {}),
     };
   }
   if (msgtype === "chatRecord") {
@@ -871,6 +906,7 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
         atMentions,
         atUserDingtalkIds,
         ...(atUserStaffIds ? { atUserStaffIds } : {}),
+        ...(atUserIdentities ? { atUserIdentities } : {}),
       };
     }
     if (chatRecordText) {
@@ -881,6 +917,7 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
         atMentions,
         atUserDingtalkIds,
         ...(atUserStaffIds ? { atUserStaffIds } : {}),
+        ...(atUserIdentities ? { atUserIdentities } : {}),
       };
     }
     return {
@@ -890,6 +927,7 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
       atMentions,
       atUserDingtalkIds,
       ...(atUserStaffIds ? { atUserStaffIds } : {}),
+      ...(atUserIdentities ? { atUserIdentities } : {}),
     };
   }
 
@@ -900,5 +938,6 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
     atMentions,
     atUserDingtalkIds,
     ...(atUserStaffIds ? { atUserStaffIds } : {}),
+    ...(atUserIdentities ? { atUserIdentities } : {}),
   };
 }

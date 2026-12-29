@@ -491,6 +491,8 @@ export interface MessageContent {
   atUserDingtalkIds?: string[];
   /** Structured staffIds from webhook/stream atUsers payload when provided by DingTalk. */
   atUserStaffIds?: string[];
+  /** Per-record { dingtalkId, staffId } pairings preserved from webhook/stream atUsers. */
+  atUserIdentities?: Array<{ dingtalkId: string; staffId?: string }>;
 }
 
 /**
