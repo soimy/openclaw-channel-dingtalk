@@ -1,14 +1,18 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { createCardDraftController } from "../../src/card-draft-controller";
-import * as cardService from "../../src/card-service";
-import { AICardStatus } from "../../src/types";
-import type { AICardInstance } from "../../src/types";
+import { createCardDraftController } from "../../src/card/card-draft-controller";
+import { createCardTaskProgressController } from "../../src/card/card-task-progress";
+import * as cardService from "../../src/card/card-service";
+import { AICardStatus } from "../../src/platform/types";
+import type { AICardInstance, CardBlock } from "../../src/platform/types";
 
-vi.mock("../../src/card-service", async (importOriginal) => {
-    const actual = await importOriginal<typeof import("../../src/card-service")>();
+vi.mock("../../src/card/card-service", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("../../src/card/card-service")>();
     return {
         ...actual,
         streamAICard: vi.fn(),
+        updateAICardBlockList: vi.fn(),
+        streamAICardContent: vi.fn(),
+        clearAICardStreamingContent: vi.fn(),
     };
 });
 
@@ -25,38 +29,366 @@ function makeCard(overrides: Partial<AICardInstance> = {}): AICardInstance {
     } as AICardInstance;
 }
 
+function parseBlocks(content: string): CardBlock[] {
+    try {
+        return JSON.parse(content);
+    } catch {
+        return [];
+    }
+}
+
+function getBlockText(blocks: CardBlock[], index: number): string {
+    const block = blocks[index];
+    if (!block) return "";
+    return "markdown" in block ? block.markdown : "";
+}
+
+function getProcessBlockText(text: string): string {
+    const lines = text.split("\n").filter((line) => line.trim());
+    return lines
+        .map((line) => `> <font sizeToken=common_footnote_text_style__font_size colorTokenV2=common_level2_base_color>${line}</font>`)
+        .join("\n");
+}
+
 describe("card-draft-controller", () => {
-    const streamAICardMock = vi.mocked(cardService.streamAICard);
+    const updateAICardBlockListMock = vi.mocked(cardService.updateAICardBlockList);
+    const streamAICardContentMock = vi.mocked(cardService.streamAICardContent);
+    const clearAICardStreamingContentMock = vi.mocked(cardService.clearAICardStreamingContent);
 
     beforeEach(() => {
         vi.useFakeTimers();
-        streamAICardMock.mockReset();
-        streamAICardMock.mockResolvedValue(undefined);
+        updateAICardBlockListMock.mockReset();
+        updateAICardBlockListMock.mockResolvedValue(undefined);
+        streamAICardContentMock.mockReset();
+        streamAICardContentMock.mockResolvedValue(undefined);
+        clearAICardStreamingContentMock.mockReset();
+        clearAICardStreamingContentMock.mockResolvedValue(undefined);
     });
 
     afterEach(() => {
         vi.useRealTimers();
     });
 
-    it("updateAnswer sends answer text via streamAICard", async () => {
+    it("updateAnswer sends answer block via updateAICardBlockList", async () => {
         const card = makeCard();
         const ctrl = createCardDraftController({ card, throttleMs: 0 });
 
         ctrl.updateAnswer("Hello world");
         await vi.advanceTimersByTimeAsync(0);
 
-        expect(streamAICardMock).toHaveBeenCalledWith(card, "Hello world", false, undefined);
+        const sentContent = updateAICardBlockListMock.mock.calls[0]?.[1] as string;
+        const blocks = parseBlocks(sentContent);
+        expect(getBlockText(blocks, 0)).toBe("Hello world");
     });
 
-    it("updateReasoning sends a rendered thinking block", async () => {
+    it("splits an oversized answer into multiple blocks (issue #615)", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({ card, throttleMs: 0 });
+
+        const longAnswer = "中".repeat(2501);
+        ctrl.updateAnswer(longAnswer, { stream: false, renderBlocks: true });
+        await vi.advanceTimersByTimeAsync(0);
+
+        const blocks = parseBlocks(ctrl.getRenderedBlocks());
+        expect(blocks.length).toBeGreaterThan(1);
+        for (const block of blocks) {
+            expect(Array.from("markdown" in block ? block.markdown : "").length).toBeLessThanOrEqual(2500);
+        }
+        // Content is preserved in order (join drops inserted chunk newlines).
+        expect(blocks.map((b) => ("markdown" in b ? b.markdown : "")).join("").replace(/\n/g, "")).toBe(longAnswer);
+    });
+
+    it("getRenderedContent returns the raw oversized answer without fabricated separators (issue #615 review)", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({ card, throttleMs: 0 });
+
+        const longAnswer = "A".repeat(5000);
+        ctrl.updateAnswer(longAnswer, { stream: false, renderBlocks: true });
+        await vi.advanceTimersByTimeAsync(0);
+
+        // Display-layer split affects blockList only; content extraction must
+        // reproduce the original text losslessly (no injected "\n\n").
+        expect(ctrl.getRenderedContent()).toBe(longAnswer);
+        const blocks = parseBlocks(ctrl.getRenderedBlocks());
+        expect(blocks.length).toBeGreaterThan(1);
+    });
+
+    it("passes getStatusLine result to updateAICardBlockList", async () => {
+        const card = makeCard();
+        const getStatusLine = vi.fn().mockReturnValue("claude-sonnet | high");
+        const ctrl = createCardDraftController({ card, throttleMs: 0, getStatusLine });
+
+        ctrl.updateAnswer("Hello");
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(updateAICardBlockListMock).toHaveBeenCalledTimes(1);
+        const opts = updateAICardBlockListMock.mock.calls[0]?.[3];
+        expect(opts).toEqual({ statusLine: "claude-sonnet | high" });
+    });
+
+    it("omits statusLine option when getStatusLine returns undefined", async () => {
+        const card = makeCard();
+        const getStatusLine = vi.fn().mockReturnValue(undefined);
+        const ctrl = createCardDraftController({ card, throttleMs: 0, getStatusLine });
+
+        ctrl.updateAnswer("Hello");
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(updateAICardBlockListMock).toHaveBeenCalledTimes(1);
+        const opts = updateAICardBlockListMock.mock.calls[0]?.[3];
+        expect(opts).toBeUndefined();
+    });
+
+    it("updateReasoning sends a thinking block", async () => {
         const card = makeCard();
         const ctrl = createCardDraftController({ card, throttleMs: 0 });
 
         ctrl.updateReasoning("Analyzing...");
         await vi.advanceTimersByTimeAsync(0);
 
-        const sentContent = streamAICardMock.mock.calls[0]?.[1] as string;
-        expect(sentContent).toContain("> Analyzing...");
+        const sentContent = updateAICardBlockListMock.mock.calls[0]?.[1] as string;
+        expect(sentContent).toContain("Analyzing...");
+    });
+
+    it("wraps thinking blocks with quote and font styling", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({ card, throttleMs: 0 });
+
+        ctrl.updateReasoning("Analyzing...");
+        await vi.advanceTimersByTimeAsync(0);
+
+        const sentContent = updateAICardBlockListMock.mock.calls[0]?.[1] as string;
+        const blocks = parseBlocks(sentContent);
+        expect(blocks[0]).toEqual({
+            type: 1,
+            markdown: getProcessBlockText("Analyzing..."),
+        });
+    });
+
+    it("wraps multi-line thinking blocks with per-line quote and font styling", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({ card, throttleMs: 0 });
+
+        await ctrl.appendThinkingBlock("Reason: 先检查当前目录\n还在整理发送链路\n确认 reply strategy 入口");
+        await vi.advanceTimersByTimeAsync(0);
+
+        const sentContent = updateAICardBlockListMock.mock.calls[0]?.[1] as string;
+        const blocks = parseBlocks(sentContent);
+        expect(blocks[0]).toEqual({
+            type: 1,
+            markdown: getProcessBlockText("Reason: 先检查当前目录\n还在整理发送链路\n确认 reply strategy 入口"),
+        });
+        // Each line must have its own `> <font>...</font>` wrapper
+        const lines = blocks[0]?.markdown?.split("\n") ?? [];
+        expect(lines).toHaveLength(3);
+        for (const line of lines) {
+            expect(line).toMatch(/^> <font .+>.+<\/font>$/);
+        }
+    });
+
+    it("wraps tool blocks with quote and font styling", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({ card, throttleMs: 0 }) as any;
+
+        await ctrl.updateTool("Exec: pwd");
+        await vi.advanceTimersByTimeAsync(0);
+
+        const sentContent = updateAICardBlockListMock.mock.calls[0]?.[1] as string;
+        const blocks = parseBlocks(sentContent);
+        expect(blocks[0]).toEqual({
+            type: 2,
+            markdown: getProcessBlockText("Exec: pwd"),
+        });
+    });
+
+    it("replaces and clears a single live task progress block", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({ card, throttleMs: 0 });
+
+        await ctrl.updateProgress("⏳ 任务处理中\n当前阶段：正在检查配置");
+        await vi.advanceTimersByTimeAsync(0);
+        await ctrl.updateProgress("⏳ 任务处理中\n当前阶段：正在验证服务");
+        await vi.advanceTimersByTimeAsync(0);
+
+        let blocks = parseBlocks(ctrl.getRenderedBlocks());
+        expect(blocks).toHaveLength(2);
+        expect(getBlockText(blocks, 1)).toContain("正在验证服务");
+        expect(getBlockText(blocks, 1)).not.toContain("正在检查配置");
+
+        await ctrl.clearProgress();
+        await vi.advanceTimersByTimeAsync(0);
+
+        blocks = parseBlocks(ctrl.getRenderedBlocks());
+        expect(blocks).toHaveLength(0);
+    });
+
+    it("renders every progress field as its own plain footnote block", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({ card, throttleMs: 0 });
+
+        await ctrl.updateProgress("⏳ 任务处理中\n当前阶段：正在检查配置\n已完成：2 步");
+        await vi.advanceTimersByTimeAsync(0);
+
+        const blocks = parseBlocks(ctrl.getRenderedBlocks());
+        // Real-device finding: inside one multi-line markdown block the DingTalk
+        // client only re-rendered the trailing line, so "已完成：N 步" froze at
+        // its first value. Each field is its own block now.
+        expect(blocks).toHaveLength(3);
+        const fields = blocks.map((_, index) => getBlockText(blocks, index));
+        expect(fields[0]).toContain("任务处理中");
+        expect(fields[1]).toContain("正在检查配置");
+        expect(fields[2]).toContain("已完成：2 步");
+
+        for (const field of fields) {
+            // Real-device feedback: the quoted process style indented the summary
+            // behind a quote bar and ran the fields together.
+            expect(field.startsWith(">")).toBe(false);
+            expect(field).not.toContain("\n");
+            expect(field.endsWith("  ")).toBe(false);
+        }
+    });
+
+    it("never copies the rendered card body into debug logs", async () => {
+        const card = makeCard();
+        const log = { debug: vi.fn(), warn: vi.fn() };
+        const ctrl = createCardDraftController({ card, throttleMs: 0, log });
+
+        await ctrl.updateProgress("执行检查中，已完成 1 步，耗时 2 秒");
+        await vi.advanceTimersByTimeAsync(0);
+
+        const frameLogs = log.debug.mock.calls
+            .map((call) => String(call[0]))
+            .filter((line) => line.includes("BlockList frame"));
+        expect(frameLogs).not.toHaveLength(0);
+        for (const line of frameLogs) {
+            // Card bodies carry user content; only metadata may be logged.
+            expect(line).not.toContain("已完成");
+            expect(line).not.toContain("markdown");
+            expect(line).not.toContain("<font");
+        }
+        expect(frameLogs.at(-1)).toContain("len=");
+    });
+
+    it("sends the completed step count in the frames handed to the card API", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({ card, throttleMs: 0 });
+        let listener: ((event: unknown) => void) | undefined;
+        const runtimeEvents = {
+            onAgentEvent: vi.fn((next: (event: unknown) => void) => {
+                listener = next;
+                return vi.fn();
+            }),
+        };
+        const progress = createCardTaskProgressController({
+            sessionKey: "s1",
+            refresh: "interval",
+            runtimeEvents,
+            updateProgress: ctrl.updateProgress,
+            clearProgress: ctrl.clearProgress,
+        });
+
+        // End-to-end through the real controllers: runtime events -> timeline ->
+        // the exact blockList JSON handed to the DingTalk card API.
+        listener?.({ stream: "lifecycle", runId: "run-1", sessionKey: "s1", data: { phase: "start" } });
+        listener?.({
+            stream: "tool",
+            runId: "run-1",
+            data: { phase: "start", name: "exec", toolCallId: "tool-1" },
+        });
+        listener?.({
+            stream: "tool",
+            runId: "run-1",
+            data: { phase: "result", name: "exec", toolCallId: "tool-1", isError: false },
+        });
+        await progress.awaitDrain();
+        await vi.advanceTimersByTimeAsync(0);
+
+        const frames = updateAICardBlockListMock.mock.calls.map((call) => String(call[1] ?? ""));
+        expect(frames.at(-1)).toContain("已完成 1 步");
+    });
+
+    it("keeps an active answer block intact while a progress block is added and removed", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({ card, throttleMs: 0 });
+
+        await ctrl.updateAnswer("answer draft", { stream: false, renderBlocks: true });
+        await ctrl.updateProgress("⏳ 任务处理中\n当前阶段：正在检查配置");
+        await vi.advanceTimersByTimeAsync(0);
+
+        let blocks = parseBlocks(ctrl.getRenderedBlocks());
+        // Two progress fields render as two blocks, then the answer block.
+        expect(blocks).toHaveLength(3);
+        expect(getBlockText(blocks, 0)).toContain("任务处理中");
+        expect(getBlockText(blocks, 2)).toContain("answer draft");
+
+        await ctrl.clearProgress();
+        await vi.advanceTimersByTimeAsync(0);
+
+        blocks = parseBlocks(ctrl.getRenderedBlocks());
+        expect(blocks).toHaveLength(1);
+        expect(getBlockText(blocks, 0)).toContain("answer draft");
+
+        // The active answer index must still point at the surviving entry, so a
+        // later answer update replaces it instead of appending a second block.
+        await ctrl.updateAnswer("answer draft v2", { stream: false, renderBlocks: true });
+        await vi.advanceTimersByTimeAsync(0);
+
+        blocks = parseBlocks(ctrl.getRenderedBlocks());
+        expect(blocks).toHaveLength(1);
+        expect(getBlockText(blocks, 0)).toContain("answer draft v2");
+        expect(getBlockText(blocks, 0)).not.toContain("任务处理中");
+    });
+
+    it("clears the remote card when the progress block was the last visible block", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({ card, throttleMs: 0 });
+
+        await ctrl.updateProgress("⏳ 任务处理中\n当前阶段：正在检查配置");
+        await vi.advanceTimersByTimeAsync(0);
+        updateAICardBlockListMock.mockClear();
+
+        await ctrl.clearProgress({ clearRemoteWhenEmpty: true });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(parseBlocks(ctrl.getRenderedBlocks())).toHaveLength(0);
+        // An empty local timeline must still be pushed, otherwise the reader
+        // keeps seeing the last "任务处理中" frame on a card that was never recalled.
+        expect(updateAICardBlockListMock).toHaveBeenCalledTimes(1);
+        expect(updateAICardBlockListMock.mock.calls[0]?.[1]).toBe("[]");
+    });
+
+    it("keeps the remote card when other blocks survive the progress removal", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({ card, throttleMs: 0 });
+
+        await ctrl.updateAnswer("answer draft", { stream: false, renderBlocks: true });
+        await ctrl.updateProgress("⏳ 任务处理中\n当前阶段：正在检查配置");
+        await vi.advanceTimersByTimeAsync(0);
+        updateAICardBlockListMock.mockClear();
+
+        await ctrl.clearProgress({ clearRemoteWhenEmpty: true });
+        await vi.advanceTimersByTimeAsync(0);
+
+        const blocks = parseBlocks(ctrl.getRenderedBlocks());
+        expect(blocks).toHaveLength(1);
+        expect(getBlockText(blocks, 0)).toContain("answer draft");
+        const sentFrames = updateAICardBlockListMock.mock.calls.map((call) => String(call[1] ?? ""));
+        expect(sentFrames.every((frame) => frame !== "[]")).toBe(true);
+    });
+
+    it("never wipes a failed card while clearing progress", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({ card, throttleMs: 0 });
+
+        await ctrl.updateProgress("⏳ 任务处理中\n当前阶段：正在检查配置");
+        await vi.advanceTimersByTimeAsync(0);
+        ctrl.stop();
+        updateAICardBlockListMock.mockClear();
+
+        await ctrl.clearProgress({ clearRemoteWhenEmpty: true });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(updateAICardBlockListMock).not.toHaveBeenCalled();
     });
 
     it("answer rendering keeps the latest thinking block in the same timeline", async () => {
@@ -65,18 +397,18 @@ describe("card-draft-controller", () => {
 
         ctrl.updateReasoning("think");
         await vi.advanceTimersByTimeAsync(0);
-        expect(streamAICardMock).toHaveBeenCalledTimes(1);
+        expect(updateAICardBlockListMock).toHaveBeenCalledTimes(1);
 
-        const reasoningContent = streamAICardMock.mock.calls[0]?.[1] as string;
+        const reasoningContent = updateAICardBlockListMock.mock.calls[0]?.[1] as string;
         expect(reasoningContent).toContain("think");
 
-        streamAICardMock.mockClear();
+        updateAICardBlockListMock.mockClear();
 
         ctrl.updateAnswer("answer");
         await vi.advanceTimersByTimeAsync(0);
-        expect(streamAICardMock).toHaveBeenCalledTimes(1);
-        const rendered = streamAICardMock.mock.calls[0]?.[1] as string;
-        expect(rendered).toContain("> think");
+        expect(updateAICardBlockListMock).toHaveBeenCalledTimes(1);
+        const rendered = updateAICardBlockListMock.mock.calls[0]?.[1] as string;
+        expect(rendered).toContain("think");
         expect(rendered).toContain("answer");
     });
 
@@ -86,11 +418,11 @@ describe("card-draft-controller", () => {
 
         ctrl.updateAnswer("answer");
         await vi.advanceTimersByTimeAsync(0);
-        streamAICardMock.mockClear();
+        updateAICardBlockListMock.mockClear();
 
         ctrl.updateReasoning("late-reasoning");
         await vi.advanceTimersByTimeAsync(300);
-        expect(streamAICardMock).not.toHaveBeenCalled();
+        expect(updateAICardBlockListMock).not.toHaveBeenCalled();
     });
 
     it("late completed thinking blocks are inserted before the current answer in the same segment", async () => {
@@ -103,11 +435,11 @@ describe("card-draft-controller", () => {
         await ctrl.appendThinkingBlock("Reason: 先检查当前目录");
         await vi.advanceTimersByTimeAsync(0);
 
-        const rendered = ctrl.getRenderedContent?.() ?? "";
-        expect(rendered).toContain("> Reason: 先检查当前目录");
-        expect(rendered).toContain("最终答案");
-        expect(rendered.indexOf("> Reason: 先检查当前目录")).toBeLessThan(
-            rendered.indexOf("最终答案"),
+        const blocksJson = ctrl.getRenderedBlocks?.() ?? "";
+        expect(blocksJson).toContain("Reason: 先检查当前目录");
+        expect(blocksJson).toContain("最终答案");
+        expect(blocksJson.indexOf("Reason: 先检查当前目录")).toBeLessThan(
+            blocksJson.indexOf("最终答案"),
         );
     });
 
@@ -125,11 +457,11 @@ describe("card-draft-controller", () => {
         await ctrl.appendThinkingBlock("Reason: 再确认输出后给结论");
         await vi.advanceTimersByTimeAsync(0);
 
-        const rendered = ctrl.getRenderedContent?.() ?? "";
-        const firstThinkingIndex = rendered.indexOf("> Reason: 先检查当前目录");
-        const toolIndex = rendered.indexOf("> Exec: pwd");
-        const lateThinkingIndex = rendered.indexOf("> Reason: 再确认输出后给结论");
-        const answerIndex = rendered.indexOf("pwd 输出是 /Users/sym/clawd");
+        const blocksJson = ctrl.getRenderedBlocks?.() ?? "";
+        const firstThinkingIndex = blocksJson.indexOf("Reason: 先检查当前目录");
+        const toolIndex = blocksJson.indexOf("Exec: pwd");
+        const lateThinkingIndex = blocksJson.indexOf("Reason: 再确认输出后给结论");
+        const answerIndex = blocksJson.indexOf("pwd 输出是 /Users/sym/clawd");
 
         expect(firstThinkingIndex).toBeGreaterThanOrEqual(0);
         expect(toolIndex).toBeGreaterThan(firstThinkingIndex);
@@ -140,7 +472,7 @@ describe("card-draft-controller", () => {
     it("reasoning -> answer switch seals only the latest thinking snapshot into the timeline", async () => {
         const sent: string[] = [];
         let resolveInFlight!: () => void;
-        streamAICardMock.mockImplementation(async (_card, content) => {
+        updateAICardBlockListMock.mockImplementation(async (_card, content) => {
             sent.push(content);
             if (sent.length === 1) {
                 await new Promise<void>((r) => { resolveInFlight = r; });
@@ -162,13 +494,19 @@ describe("card-draft-controller", () => {
         await vi.advanceTimersByTimeAsync(300);
 
         const lastSent = sent[sent.length - 1];
-        expect(lastSent).toContain("> still thinking...");
-        expect(lastSent).not.toContain("> thinking...");
-        expect(lastSent).toContain("Hello");
+        expect(lastSent).toContain("still thinking...");
+        // "still thinking..." is a substring of "thinking...", so substring check
+        // is unreliable — verify via parsed blocks instead
+        const blocks = parseBlocks(lastSent);
+        expect(blocks).toHaveLength(2);
+        expect(blocks[0].type).toBe(1); // thinking
+        expect(getBlockText(blocks, 0)).toBe(getProcessBlockText("still thinking..."));
+        expect(blocks[1].type).toBe(0); // answer
+        expect(getBlockText(blocks, 1)).toBe("Hello");
     });
 
     it("isFailed becomes true when streamAICard throws", async () => {
-        streamAICardMock.mockRejectedValueOnce(new Error("API down"));
+        updateAICardBlockListMock.mockRejectedValueOnce(new Error("API down"));
 
         const card = makeCard();
         const ctrl = createCardDraftController({ card, throttleMs: 0 });
@@ -182,7 +520,7 @@ describe("card-draft-controller", () => {
     });
 
     it("updates are ignored after isFailed", async () => {
-        streamAICardMock.mockRejectedValueOnce(new Error("fail"));
+        updateAICardBlockListMock.mockRejectedValueOnce(new Error("fail"));
 
         const card = makeCard();
         const ctrl = createCardDraftController({ card, throttleMs: 0 });
@@ -191,10 +529,10 @@ describe("card-draft-controller", () => {
         await vi.advanceTimersByTimeAsync(0);
         expect(ctrl.isFailed()).toBe(true);
 
-        streamAICardMock.mockClear();
+        updateAICardBlockListMock.mockClear();
         ctrl.updateAnswer("second");
         await vi.advanceTimersByTimeAsync(300);
-        expect(streamAICardMock).not.toHaveBeenCalled();
+        expect(updateAICardBlockListMock).not.toHaveBeenCalled();
     });
 
     it("updates are ignored after stop", async () => {
@@ -203,20 +541,20 @@ describe("card-draft-controller", () => {
 
         ctrl.updateAnswer("before");
         await vi.advanceTimersByTimeAsync(0);
-        expect(streamAICardMock).toHaveBeenCalledTimes(1);
+        expect(updateAICardBlockListMock).toHaveBeenCalledTimes(1);
 
         ctrl.stop();
-        streamAICardMock.mockClear();
+        updateAICardBlockListMock.mockClear();
 
         ctrl.updateAnswer("after");
         await vi.advanceTimersByTimeAsync(300);
-        expect(streamAICardMock).not.toHaveBeenCalled();
+        expect(updateAICardBlockListMock).not.toHaveBeenCalled();
     });
 
     it("flush drains all pending and waits for in-flight", async () => {
         const sent: string[] = [];
         let resolveInFlight!: () => void;
-        streamAICardMock.mockImplementation(async (_card, content) => {
+        updateAICardBlockListMock.mockImplementation(async (_card, content) => {
             sent.push(content);
             if (sent.length === 1) {
                 await new Promise<void>((r) => { resolveInFlight = r; });
@@ -235,7 +573,117 @@ describe("card-draft-controller", () => {
         resolveInFlight();
         await flushDone;
 
-        expect(sent).toEqual(["first", "second"]);
+        expect(sent).toHaveLength(2);
+        const blocks0 = parseBlocks(sent[0]);
+        const blocks1 = parseBlocks(sent[1]);
+        expect(blocks0).toHaveLength(1);
+        expect(getBlockText(blocks0, 0)).toBe("first");
+        expect(blocks1).toHaveLength(1);
+        expect(getBlockText(blocks1, 0)).toBe("second");
+    });
+
+    it("throttles real-time answer content updates and keeps blockList unchanged for answer snapshots", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({
+            card,
+            throttleMs: 1000,
+            realTimeStreamEnabled: true,
+        }) as any;
+
+        await ctrl.updateAnswer("阶段1答案", { stream: true, renderBlocks: false });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(streamAICardContentMock).toHaveBeenCalledTimes(1);
+        expect(streamAICardContentMock.mock.calls[0]?.[1]).toBe("阶段1答案");
+        expect(updateAICardBlockListMock).not.toHaveBeenCalled();
+
+        await ctrl.updateAnswer("阶段2答案-初版", { stream: true, renderBlocks: false });
+        await vi.advanceTimersByTimeAsync(300);
+        expect(streamAICardContentMock).toHaveBeenCalledTimes(1);
+        expect(updateAICardBlockListMock).not.toHaveBeenCalled();
+
+        await ctrl.updateAnswer("阶段2答案-完整版", { stream: true, renderBlocks: false });
+        await vi.advanceTimersByTimeAsync(699);
+        expect(streamAICardContentMock).toHaveBeenCalledTimes(1);
+
+        await vi.advanceTimersByTimeAsync(1);
+        expect(streamAICardContentMock).toHaveBeenCalledTimes(2);
+        expect(streamAICardContentMock.mock.calls[1]?.[1]).toBe("阶段2答案-完整版");
+        expect(updateAICardBlockListMock).not.toHaveBeenCalled();
+    });
+
+    it("clears real-time content before committing the active answer at a boundary", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({
+            card,
+            throttleMs: 0,
+            realTimeStreamEnabled: true,
+        });
+
+        await ctrl.updateAnswer("阶段答案", { stream: true, renderBlocks: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(streamAICardContentMock).toHaveBeenCalledTimes(1);
+        expect(updateAICardBlockListMock).not.toHaveBeenCalled();
+
+        await ctrl.appendTool("工具结果");
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(clearAICardStreamingContentMock).toHaveBeenCalledTimes(1);
+        expect(updateAICardBlockListMock).toHaveBeenCalledTimes(1);
+        const blocks = parseBlocks(updateAICardBlockListMock.mock.calls[0]?.[1] as string);
+        expect(getBlockText(blocks, 0)).toBe("阶段答案");
+        expect(getBlockText(blocks, 1)).toContain("工具结果");
+    });
+
+    it("drops queued real-time content before a boundary blockList update", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({
+            card,
+            throttleMs: 1000,
+            realTimeStreamEnabled: true,
+        });
+
+        await ctrl.updateAnswer("阶段答案", { stream: true, renderBlocks: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(streamAICardContentMock).toHaveBeenCalledTimes(1);
+
+        await ctrl.updateAnswer("阶段答案，后面还有一长段尚未展示的流式内容，需要在边界处直接清空。", {
+            stream: true,
+            renderBlocks: false,
+        });
+        await vi.advanceTimersByTimeAsync(300);
+
+        await ctrl.appendTool("工具结果");
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(streamAICardContentMock).toHaveBeenCalledTimes(1);
+        expect(clearAICardStreamingContentMock).toHaveBeenCalledTimes(1);
+        expect(updateAICardBlockListMock).toHaveBeenCalledTimes(1);
+        const blocks = parseBlocks(updateAICardBlockListMock.mock.calls[0]?.[1] as string);
+        expect(getBlockText(blocks, 0)).toBe("阶段答案，后面还有一长段尚未展示的流式内容，需要在边界处直接清空。");
+        expect(getBlockText(blocks, 1)).toContain("工具结果");
+    });
+
+    it("clears real-time content before committing the active answer at an assistant turn boundary", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({
+            card,
+            throttleMs: 0,
+            realTimeStreamEnabled: true,
+        });
+
+        await ctrl.updateAnswer("阶段答案", { stream: true, renderBlocks: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(streamAICardContentMock).toHaveBeenCalledTimes(1);
+        expect(updateAICardBlockListMock).not.toHaveBeenCalled();
+
+        await ctrl.notifyNewAssistantTurn();
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(clearAICardStreamingContentMock).toHaveBeenCalledTimes(1);
+        expect(updateAICardBlockListMock).toHaveBeenCalledTimes(1);
+        const blocks = parseBlocks(updateAICardBlockListMock.mock.calls[0]?.[1] as string);
+        expect(getBlockText(blocks, 0)).toBe("阶段答案");
     });
 
     it("getLastContent returns last successfully sent content", async () => {
@@ -246,11 +694,19 @@ describe("card-draft-controller", () => {
 
         ctrl.updateAnswer("content-1");
         await vi.advanceTimersByTimeAsync(0);
-        expect(ctrl.getLastContent()).toBe("content-1");
+        const blocks1 = parseBlocks(ctrl.getLastContent());
+        expect(blocks1).toHaveLength(1);
+        expect(blocks1[0].type).toBe(0); // answer
+        expect(blocks1[0]).toHaveProperty("markdown");
+        expect(getBlockText(blocks1, 0)).toBe("content-1");
 
         ctrl.updateAnswer("content-2");
         await vi.advanceTimersByTimeAsync(0);
-        expect(ctrl.getLastContent()).toBe("content-2");
+        const blocks2 = parseBlocks(ctrl.getLastContent());
+        expect(blocks2).toHaveLength(1);
+        expect(blocks2[0].type).toBe(0); // answer
+        expect(blocks2[0]).toHaveProperty("markdown");
+        expect(getBlockText(blocks2, 0)).toBe("content-2");
     });
 
     it("getLastContent does not update on failed send", async () => {
@@ -259,19 +715,22 @@ describe("card-draft-controller", () => {
 
         ctrl.updateAnswer("good");
         await vi.advanceTimersByTimeAsync(0);
-        expect(ctrl.getLastContent()).toBe("good");
+        // lastSentContent is now JSON CardBlock[]
+        const goodContent = ctrl.getLastContent();
+        expect(goodContent).toContain("good");
 
-        streamAICardMock.mockRejectedValueOnce(new Error("fail"));
+        updateAICardBlockListMock.mockRejectedValueOnce(new Error("fail"));
         ctrl.updateAnswer("bad");
         await vi.advanceTimersByTimeAsync(0);
 
-        expect(ctrl.getLastContent()).toBe("good");
+        // Should still have "good" content, not "bad"
+        expect(ctrl.getLastContent()).toBe(goodContent);
     });
 
     it("waitForInFlight resolves after current in-flight completes", async () => {
         let resolveInFlight!: () => void;
         let inFlightDone = false;
-        streamAICardMock.mockImplementation(async () => {
+        updateAICardBlockListMock.mockImplementation(async () => {
             await new Promise<void>((r) => { resolveInFlight = r; });
             inFlightDone = true;
         });
@@ -289,24 +748,23 @@ describe("card-draft-controller", () => {
         expect(inFlightDone).toBe(true);
     });
 
-    it("notifyNewAssistantTurn: next updateAnswer prepends previous answer content", async () => {
+    it("notifyNewAssistantTurn: next updateAnswer keeps previous answer and appends new", async () => {
         const card = makeCard();
         const ctrl = createCardDraftController({ card, throttleMs: 0 });
 
         ctrl.updateAnswer("Turn 1 content");
         await vi.advanceTimersByTimeAsync(0);
-        streamAICardMock.mockClear();
+        updateAICardBlockListMock.mockClear();
 
         ctrl.notifyNewAssistantTurn();
         ctrl.updateAnswer("Turn 2");
         await vi.advanceTimersByTimeAsync(0);
 
-        expect(streamAICardMock).toHaveBeenCalledWith(
-            card,
-            "Turn 1 content\nTurn 2",
-            false,
-            undefined,
-        );
+        // After notifyNewAssistantTurn, the old answer is sealed and new answer is appended
+        // getFinalAnswerContent should include both turns joined
+        const answerText = ctrl.getFinalAnswerContent();
+        expect(answerText).toContain("Turn 1 content");
+        expect(answerText).toContain("Turn 2");
     });
 
     it("notifyNewAssistantTurn: without prior answer content does not prepend", async () => {
@@ -315,18 +773,15 @@ describe("card-draft-controller", () => {
 
         ctrl.updateReasoning("thinking...");
         await vi.advanceTimersByTimeAsync(0);
-        streamAICardMock.mockClear();
+        updateAICardBlockListMock.mockClear();
 
         ctrl.notifyNewAssistantTurn();
         ctrl.updateAnswer("first answer");
         await vi.advanceTimersByTimeAsync(0);
 
-        expect(streamAICardMock).toHaveBeenCalledWith(
-            card,
-            "first answer",
-            false,
-            undefined,
-        );
+        const sentContent = updateAICardBlockListMock.mock.calls[0]?.[1] as string;
+        const blocks = parseBlocks(sentContent);
+        expect(getBlockText(blocks, 0)).toBe("first answer");
     });
 
     it("notifyNewAssistantTurn: resets phase to idle, allowing reasoning again", async () => {
@@ -335,14 +790,32 @@ describe("card-draft-controller", () => {
 
         ctrl.updateAnswer("answer");
         await vi.advanceTimersByTimeAsync(0);
-        streamAICardMock.mockClear();
+        updateAICardBlockListMock.mockClear();
 
         ctrl.notifyNewAssistantTurn();
         ctrl.updateReasoning("new thinking");
         await vi.advanceTimersByTimeAsync(0);
 
-        const sentContent = streamAICardMock.mock.calls[0]?.[1] as string;
-        expect(sentContent).toContain("> new thinking");
+        const sentContent = updateAICardBlockListMock.mock.calls[0]?.[1] as string;
+        expect(sentContent).toContain("new thinking");
+    });
+
+    it("notifyNewAssistantTurn can discard the active answer draft before sealing the turn", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({ card, throttleMs: 0 }) as any;
+
+        await ctrl.appendThinkingBlock("Reason: 先检查当前目录");
+        await ctrl.updateAnswer("分步推理过程如下：先计算每个人的效率");
+        await vi.advanceTimersByTimeAsync(0);
+
+        await ctrl.notifyNewAssistantTurn({ discardActiveAnswer: true });
+        await ctrl.updateAnswer("任务预计 3 天完成。");
+        await vi.advanceTimersByTimeAsync(0);
+
+        const blocksJson = ctrl.getRenderedBlocks?.() ?? "";
+        expect(blocksJson).toContain("Reason: 先检查当前目录");
+        expect(blocksJson).toContain("任务预计 3 天完成。");
+        expect(blocksJson).not.toContain("分步推理过程如下：先计算每个人的效率");
     });
 
     it("getLastAnswerContent only tracks answer phase sends", async () => {
@@ -352,21 +825,21 @@ describe("card-draft-controller", () => {
         ctrl.updateReasoning("thinking");
         await vi.advanceTimersByTimeAsync(0);
         expect(ctrl.getLastAnswerContent()).toBe("");
-        expect(ctrl.getLastContent()).toContain("> thinking");
+        expect(ctrl.getLastContent()).toContain("thinking");
 
         ctrl.updateAnswer("answer text");
         await vi.advanceTimersByTimeAsync(0);
         expect(ctrl.getLastAnswerContent()).toBe("answer text");
     });
 
-    it("renders thinking and tool blocks as plain blockquotes while leaving answer plain", async () => {
+    it("renders thinking and tool blocks as separate CardBlocks while leaving answer plain", async () => {
         const card = makeCard();
         const ctrl = createCardDraftController({ card, throttleMs: 0 }) as any;
 
         ctrl.updateReasoning("先检查改动");
         await vi.advanceTimersByTimeAsync(0);
 
-        expect(typeof ctrl.getRenderedContent).toBe("function");
+        expect(typeof ctrl.getRenderedBlocks).toBe("function");
         expect(typeof ctrl.updateTool).toBe("function");
 
         await ctrl.updateTool("git diff --stat");
@@ -375,18 +848,38 @@ describe("card-draft-controller", () => {
         ctrl.updateAnswer("这里是最终回复");
         await vi.advanceTimersByTimeAsync(0);
 
-        const rendered = ctrl.getRenderedContent?.() ?? "";
-        expect(rendered).toContain("> 先检查改动");
-        expect(rendered).toContain("> git diff --stat");
-        expect(rendered).toContain("这里是最终回复");
-        expect(rendered).not.toContain("> 这里是最终回复");
+        const blocksJson = ctrl.getRenderedBlocks?.() ?? "";
+        const blocks = parseBlocks(blocksJson);
+        expect(blocks).toHaveLength(3);
+        expect(blocks[0].type).toBe(1); // thinking
+        expect(blocks[1].type).toBe(2); // tool
+        expect(blocks[2].type).toBe(0); // answer
+        expect(getBlockText(blocks, 0)).toBe(getProcessBlockText("先检查改动"));
+        expect(getBlockText(blocks, 1)).toBe(getProcessBlockText("git diff --stat"));
+        expect(getBlockText(blocks, 2)).toBe("这里是最终回复");
+    });
+
+    it("renders image blocks with mediaId and text", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({ card, throttleMs: 0 }) as any;
+
+        await ctrl.appendImageBlock("@media_123", "系统架构图");
+        await vi.advanceTimersByTimeAsync(0);
+
+        const sentContent = updateAICardBlockListMock.mock.calls[0]?.[1] as string;
+        const blocks = parseBlocks(sentContent);
+        expect(blocks[0]).toEqual({
+            type: 3,
+            mediaId: "@media_123",
+            text: "系统架构图",
+        });
     });
 
     it("replaces the live thinking block instead of appending multiple reasoning snapshots", async () => {
         const card = makeCard();
         const ctrl = createCardDraftController({ card, throttleMs: 0 }) as any;
 
-        expect(typeof ctrl.getRenderedContent).toBe("function");
+        expect(typeof ctrl.getRenderedBlocks).toBe("function");
 
         ctrl.updateReasoning("第一版思考");
         await vi.advanceTimersByTimeAsync(0);
@@ -394,9 +887,9 @@ describe("card-draft-controller", () => {
         ctrl.updateReasoning("第二版思考");
         await vi.advanceTimersByTimeAsync(0);
 
-        const rendered = ctrl.getRenderedContent?.() ?? "";
-        expect(rendered).toContain("第二版思考");
-        expect(rendered).not.toContain("第一版思考");
+        const blocksJson = ctrl.getRenderedBlocks?.() ?? "";
+        expect(blocksJson).toContain("第二版思考");
+        expect(blocksJson).not.toContain("第一版思考");
     });
 
     it("appends completed thinking blocks without live replacement semantics", async () => {
@@ -410,9 +903,9 @@ describe("card-draft-controller", () => {
         await ctrl.appendThinkingBlock("Reason: 再确认 reply strategy 入口");
         await vi.advanceTimersByTimeAsync(0);
 
-        const rendered = ctrl.getRenderedContent?.() ?? "";
-        expect(rendered).toContain("> Reason: 先检查当前目录");
-        expect(rendered).toContain("> Reason: 再确认 reply strategy 入口");
+        const blocksJson = ctrl.getRenderedBlocks?.() ?? "";
+        expect(blocksJson).toContain("Reason: 先检查当前目录");
+        expect(blocksJson).toContain("Reason: 再确认 reply strategy 入口");
     });
 
     it("notifyNewAssistantTurn keeps earlier answer text and appends the next answer turn", async () => {
@@ -451,18 +944,18 @@ describe("card-draft-controller", () => {
         expect(answerOnly).not.toContain("工具");
     });
 
-    it("keeps html-sensitive tool text inside quoted markdown lines", async () => {
+    it("keeps html-sensitive tool text inside tool blocks", async () => {
         const card = makeCard();
         const ctrl = createCardDraftController({ card, throttleMs: 0 }) as any;
 
         await ctrl.updateTool("<div>hello</div>");
         await vi.advanceTimersByTimeAsync(0);
 
-        const rendered = ctrl.getRenderedContent?.() ?? "";
-        expect(rendered).toContain("> <div>hello</div>");
+        const blocksJson = ctrl.getRenderedBlocks?.() ?? "";
+        expect(blocksJson).toContain("<div>hello</div>");
     });
 
-    it("uses a tighter separator between process blocks and answer text", async () => {
+    it("sends tool and answer as separate blocks", async () => {
         const card = makeCard();
         const ctrl = createCardDraftController({ card, throttleMs: 0 }) as any;
 
@@ -471,14 +964,16 @@ describe("card-draft-controller", () => {
         await ctrl.updateAnswer("当前工作目录是 /Users/sym/clawd");
         await vi.advanceTimersByTimeAsync(0);
 
-        const rendered = ctrl.getRenderedContent?.() ?? "";
-        const streamed = streamAICardMock.mock.calls.at(-1)?.[1] as string;
-        expect(streamed).toContain("> Exec: pwd\n当前工作目录是 /Users/sym/clawd");
-        expect(streamed).not.toContain("> Exec: pwd\n\n当前工作目录是 /Users/sym/clawd");
-        expect(rendered).toContain("> Exec: pwd\n\n当前工作目录是 /Users/sym/clawd");
+        const streamed = updateAICardBlockListMock.mock.calls[updateAICardBlockListMock.mock.calls.length - 1]?.[1] as string;
+        const blocks = parseBlocks(streamed);
+        expect(blocks).toHaveLength(2);
+        expect(blocks[0].type).toBe(2); // tool
+        expect(blocks[1].type).toBe(0); // answer
+        expect(getBlockText(blocks, 0)).toBe(getProcessBlockText("Exec: pwd"));
+        expect(getBlockText(blocks, 1)).toBe("当前工作目录是 /Users/sym/clawd");
     });
 
-    it("uses tight separators across thinking, tool, and answer while streaming", async () => {
+    it("sends thinking, tool, and answer as separate blocks", async () => {
         const card = makeCard();
         const ctrl = createCardDraftController({ card, throttleMs: 0 }) as any;
 
@@ -489,19 +984,15 @@ describe("card-draft-controller", () => {
         await ctrl.updateAnswer("当前工作目录是 /Users/sym/clawd");
         await vi.advanceTimersByTimeAsync(0);
 
-        const streamed = streamAICardMock.mock.calls.at(-1)?.[1] as string;
-        expect(streamed).toContain(
-            "> Reason: 先检查当前目录\n> Exec: pwd\n当前工作目录是 /Users/sym/clawd",
-        );
-        expect(streamed).not.toContain(
-            "> Reason: 先检查当前目录\n\n> Exec: pwd",
-        );
-        expect(streamed).not.toContain(
-            "> Exec: pwd\n\n当前工作目录是 /Users/sym/clawd",
-        );
+        const streamed = updateAICardBlockListMock.mock.calls[updateAICardBlockListMock.mock.calls.length - 1]?.[1] as string;
+        const blocks = parseBlocks(streamed);
+        expect(blocks).toHaveLength(3);
+        expect(blocks[0].type).toBe(1); // thinking
+        expect(blocks[1].type).toBe(2); // tool
+        expect(blocks[2].type).toBe(0); // answer
     });
 
-    it("uses tight separators between adjacent tool blocks while streaming", async () => {
+    it("sends multiple adjacent tool blocks as separate entries", async () => {
         const card = makeCard();
         const ctrl = createCardDraftController({ card, throttleMs: 0 }) as any;
 
@@ -510,12 +1001,16 @@ describe("card-draft-controller", () => {
         await ctrl.updateTool("Exec: printf ok");
         await vi.advanceTimersByTimeAsync(0);
 
-        const streamed = streamAICardMock.mock.calls.at(-1)?.[1] as string;
-        expect(streamed).toContain("> Exec: pwd\n> Exec: printf ok");
-        expect(streamed).not.toContain("> Exec: pwd\n\n> Exec: printf ok");
+        const streamed = updateAICardBlockListMock.mock.calls[updateAICardBlockListMock.mock.calls.length - 1]?.[1] as string;
+        const blocks = parseBlocks(streamed);
+        expect(blocks).toHaveLength(2);
+        expect(blocks[0].type).toBe(2);
+        expect(blocks[1].type).toBe(2);
+        expect(getBlockText(blocks, 0)).toBe(getProcessBlockText("Exec: pwd"));
+        expect(getBlockText(blocks, 1)).toBe(getProcessBlockText("Exec: printf ok"));
     });
 
-    it("final rendered timeline keeps a blank line between process blocks and answer text", async () => {
+    it("getRenderedBlocks returns JSON blocks array", async () => {
         const card = makeCard();
         const ctrl = createCardDraftController({ card, throttleMs: 0 }) as any;
 
@@ -524,9 +1019,45 @@ describe("card-draft-controller", () => {
         await ctrl.updateAnswer("当前工作目录是 /Users/sym/clawd");
         await vi.advanceTimersByTimeAsync(0);
 
-        const finalRendered = ctrl.getRenderedContent?.() ?? "";
-        expect(finalRendered).toContain("> Exec: pwd\n\n当前工作目录是 /Users/sym/clawd");
-        expect(finalRendered).not.toContain("> Exec: pwd\n当前工作目录是 /Users/sym/clawd");
+        const blocksJson = ctrl.getRenderedBlocks?.() ?? "";
+        const blocks = parseBlocks(blocksJson);
+        expect(blocks).toHaveLength(2);
+        expect(blocks[0].type).toBe(2); // tool
+        expect(blocks[1].type).toBe(0); // answer
+    });
+
+    it("getRenderedContent returns pure markdown text from answer blocks", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({ card, throttleMs: 0 }) as any;
+
+        await ctrl.updateTool("Exec: pwd");
+        await vi.advanceTimersByTimeAsync(0);
+        await ctrl.updateAnswer("当前工作目录是 /Users/sym/clawd");
+        await vi.advanceTimersByTimeAsync(0);
+
+        const markdown = ctrl.getRenderedContent?.() ?? "";
+        // Should be pure markdown, not JSON
+        expect(markdown).toBe("当前工作目录是 /Users/sym/clawd");
+        expect(markdown).not.toContain('"type"');
+        expect(markdown).not.toContain('"markdown"');
+    });
+
+    it("getRenderedContent joins multiple answer blocks with double newlines", async () => {
+        const card = makeCard();
+        const ctrl = createCardDraftController({ card, throttleMs: 0 }) as any;
+
+        ctrl.updateAnswer("Turn 1 answer");
+        await vi.advanceTimersByTimeAsync(0);
+        ctrl.notifyNewAssistantTurn();
+        await ctrl.updateTool("Exec: pwd");
+        await vi.advanceTimersByTimeAsync(0);
+        ctrl.updateAnswer("Turn 2 answer");
+        await vi.advanceTimersByTimeAsync(0);
+
+        const markdown = ctrl.getRenderedContent?.() ?? "";
+        expect(markdown).toBe("Turn 1 answer\n\nTurn 2 answer");
+        // Should not contain tool block text
+        expect(markdown).not.toContain("Exec: pwd");
     });
 
     it("preserves interleaved answer and tool blocks in event order", async () => {
@@ -550,12 +1081,12 @@ describe("card-draft-controller", () => {
         ctrl.updateAnswer("阶段3答案：两次工具都已完成");
         await vi.advanceTimersByTimeAsync(0);
 
-        const rendered = ctrl.getRenderedContent?.() ?? "";
-        const phase1Index = rendered.indexOf("阶段1答案：准备先检查当前目录");
-        const tool1Index = rendered.indexOf("🛠️ Exec: pwd");
-        const phase2Index = rendered.indexOf("阶段2答案：pwd 已返回结果");
-        const tool2Index = rendered.indexOf("🛠️ Exec: printf ok");
-        const phase3Index = rendered.indexOf("阶段3答案：两次工具都已完成");
+        const blocksJson = ctrl.getRenderedBlocks?.() ?? "";
+        const phase1Index = blocksJson.indexOf("阶段1答案：准备先检查当前目录");
+        const tool1Index = blocksJson.indexOf("🛠️ Exec: pwd");
+        const phase2Index = blocksJson.indexOf("阶段2答案：pwd 已返回结果");
+        const tool2Index = blocksJson.indexOf("🛠️ Exec: printf ok");
+        const phase3Index = blocksJson.indexOf("阶段3答案：两次工具都已完成");
 
         expect(phase1Index).toBeGreaterThanOrEqual(0);
         expect(tool1Index).toBeGreaterThan(phase1Index);
@@ -566,7 +1097,7 @@ describe("card-draft-controller", () => {
 
     it("flushes the latest answer frame before appending a new tool block", async () => {
         const sent: string[] = [];
-        streamAICardMock.mockImplementation(async (_card, content) => {
+        updateAICardBlockListMock.mockImplementation(async (_card, content) => {
             sent.push(content);
         });
 
@@ -590,7 +1121,7 @@ describe("card-draft-controller", () => {
     it("waits for the tool boundary frame before starting the next answer block", async () => {
         const sent: string[] = [];
         let resolveToolFrame!: () => void;
-        streamAICardMock.mockImplementation(async (_card, content) => {
+        updateAICardBlockListMock.mockImplementation(async (_card, content) => {
             sent.push(content);
             if (content.includes("🛠️ Exec: pwd") && !content.includes("阶段2答案")) {
                 await new Promise<void>((r) => { resolveToolFrame = r; });
@@ -609,15 +1140,15 @@ describe("card-draft-controller", () => {
         const answerPromise = ctrl.updateAnswer("阶段2答案：pwd 已返回结果");
         await vi.advanceTimersByTimeAsync(0);
 
-        expect(sent.at(-1)).toContain("🛠️ Exec: pwd");
-        expect(sent.at(-1)).not.toContain("阶段2答案：pwd 已返回结果");
+        expect(sent[sent.length - 1]).toContain("🛠️ Exec: pwd");
+        expect(sent[sent.length - 1]).not.toContain("阶段2答案：pwd 已返回结果");
 
         resolveToolFrame();
         await toolPromise;
         await answerPromise;
         await vi.advanceTimersByTimeAsync(0);
 
-        expect(sent.at(-1)).toContain("阶段2答案：pwd 已返回结果");
+        expect(sent[sent.length - 1]).toContain("阶段2答案：pwd 已返回结果");
     });
 
     it("does not send the same rendered timeline twice", async () => {
@@ -630,7 +1161,7 @@ describe("card-draft-controller", () => {
         await controller.sealActiveThinking();
         await vi.advanceTimersByTimeAsync(0);
 
-        expect(streamAICardMock).toHaveBeenCalledTimes(1);
+        expect(updateAICardBlockListMock).toHaveBeenCalledTimes(1);
     });
 
     it("does not resend when updateAnswer receives unchanged text", async () => {
@@ -643,8 +1174,7 @@ describe("card-draft-controller", () => {
         await controller.updateAnswer("same text");
         await vi.advanceTimersByTimeAsync(0);
 
-        expect(streamAICardMock).toHaveBeenCalledTimes(1);
-        expect(streamAICardMock).toHaveBeenLastCalledWith(card, "same text", false, undefined);
+        expect(updateAICardBlockListMock).toHaveBeenCalledTimes(1);
     });
 
     it("does not suppress the first fresh-turn reasoning update after pending reset", async () => {
@@ -654,15 +1184,16 @@ describe("card-draft-controller", () => {
         await controller.updateReasoning("首次思考");
         await vi.advanceTimersByTimeAsync(0);
 
-        streamAICardMock.mockClear();
+        updateAICardBlockListMock.mockClear();
 
         await controller.updateReasoning("同一条思考");
         await controller.notifyNewAssistantTurn();
         await controller.updateReasoning("同一条思考");
         await vi.advanceTimersByTimeAsync(300);
 
-        expect(streamAICardMock).toHaveBeenCalledTimes(1);
-        expect(streamAICardMock).toHaveBeenLastCalledWith(card, "> 同一条思考", false, undefined);
+        expect(updateAICardBlockListMock).toHaveBeenCalledTimes(1);
+        const sentContent = updateAICardBlockListMock.mock.calls[0]?.[1] as string;
+        expect(sentContent).toContain("同一条思考");
     });
 
     it("cancels stale queued frame when timeline reverts to last sent content", async () => {
@@ -672,22 +1203,23 @@ describe("card-draft-controller", () => {
         await controller.updateAnswer("A");
         await vi.advanceTimersByTimeAsync(0);
 
-        streamAICardMock.mockClear();
+        updateAICardBlockListMock.mockClear();
 
         await controller.updateAnswer("B");
         await controller.updateAnswer("A");
         await vi.advanceTimersByTimeAsync(300);
 
-        expect(streamAICardMock).not.toHaveBeenCalled();
-        expect(controller.getLastContent()).toBe("A");
+        expect(updateAICardBlockListMock).not.toHaveBeenCalled();
+        const lastContent = controller.getLastContent();
+        expect(lastContent).toContain("A");
     });
 
     it("resends last sent content when reverting while a newer frame is still in-flight", async () => {
         const sent: string[] = [];
         let resolveB!: () => void;
-        streamAICardMock.mockImplementation(async (_card, content) => {
+        updateAICardBlockListMock.mockImplementation(async (_card, content) => {
             sent.push(content);
-            if (content === "B") {
+            if (content.includes("B")) {
                 await new Promise<void>((r) => { resolveB = r; });
             }
         });
@@ -697,22 +1229,22 @@ describe("card-draft-controller", () => {
 
         await controller.updateAnswer("A");
         await vi.advanceTimersByTimeAsync(0);
-        expect(sent).toEqual(["A"]);
+        expect(sent).toHaveLength(1);
 
         const sendB = controller.updateAnswer("B");
         await vi.advanceTimersByTimeAsync(0);
-        expect(sent).toEqual(["A", "B"]);
+        expect(sent).toHaveLength(2);
 
         const revertToA = controller.updateAnswer("A");
         await vi.advanceTimersByTimeAsync(0);
-        expect(sent).toEqual(["A", "B"]);
+        expect(sent).toHaveLength(2);
 
         resolveB();
         await sendB;
         await revertToA;
         await vi.advanceTimersByTimeAsync(0);
 
-        expect(sent).toEqual(["A", "B", "A"]);
-        expect(controller.getLastContent()).toBe("A");
+        expect(sent).toHaveLength(3);
+        expect(sent[sent.length - 1]).toContain("A");
     });
 });

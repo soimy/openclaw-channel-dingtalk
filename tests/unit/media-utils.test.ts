@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import axios from 'axios';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { detectMediaTypeFromExtension, getVoiceDurationMs, prepareMediaInput, uploadMedia } from '../../src/media-utils';
+import { detectMediaTypeFromExtension, getVoiceDurationMs, prepareMediaInput, resolveOutboundMediaType, uploadMedia } from '../../src/messaging/media-utils';
 
 const mockLoadWebMedia = vi.fn();
 const { mockRunFfmpeg, mockRunFfprobe } = vi.hoisted(() => ({
@@ -12,7 +12,7 @@ const { mockRunFfmpeg, mockRunFfprobe } = vi.hoisted(() => ({
     mockRunFfprobe: vi.fn(),
 }));
 
-vi.mock('../../src/runtime', () => ({
+vi.mock('../../src/platform/runtime', () => ({
     getDingTalkRuntime: () => ({
         media: { loadWebMedia: mockLoadWebMedia },
         channel: { media: { saveMediaBuffer: vi.fn() } },
@@ -50,6 +50,13 @@ function createTempFile(content: Buffer): string {
     return file;
 }
 
+/**
+ * Host-provided allowlist covering the temp dir a test file lives in. Direct host
+ * reads now require a configured root, so media helpers must opt in.
+ */
+function rootsFor(filePath: string): { mediaLocalRoots: string[] } {
+    return { mediaLocalRoots: [path.dirname(filePath)] };
+}
 function createTempFileWithExt(content: Buffer, ext: string): string {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dingtalk-media-'));
     const file = path.join(dir, `f_${Date.now()}${ext}`);
@@ -105,6 +112,30 @@ describe('media-utils', () => {
         expect(detectMediaTypeFromExtension('/tmp/a.pdf')).toBe('file');
     });
 
+    it('resolveOutboundMediaType returns "file" for audio extensions when asVoice is false', () => {
+        expect(resolveOutboundMediaType({ mediaPath: '/tmp/a.mp3', asVoice: false })).toBe('file');
+        expect(resolveOutboundMediaType({ mediaPath: '/tmp/a.wav', asVoice: false })).toBe('file');
+        expect(resolveOutboundMediaType({ mediaPath: '/tmp/a.ogg', asVoice: false })).toBe('file');
+        expect(resolveOutboundMediaType({ mediaPath: '/tmp/a.amr', asVoice: false })).toBe('file');
+    });
+
+    it('resolveOutboundMediaType returns "voice" for audio extensions when asVoice is true', () => {
+        expect(resolveOutboundMediaType({ mediaPath: '/tmp/a.mp3', asVoice: true })).toBe('voice');
+        expect(resolveOutboundMediaType({ mediaPath: '/tmp/a.wav', asVoice: true })).toBe('voice');
+        expect(resolveOutboundMediaType({ mediaPath: '/tmp/a.ogg', asVoice: true })).toBe('voice');
+        expect(resolveOutboundMediaType({ mediaPath: '/tmp/a.amr', asVoice: true })).toBe('voice');
+    });
+
+    it('resolveOutboundMediaType respects explicit mediaType for non-audio files', () => {
+        expect(resolveOutboundMediaType({ mediaPath: '/tmp/a.png', mediaType: 'image', asVoice: false })).toBe('image');
+        expect(resolveOutboundMediaType({ mediaPath: '/tmp/a.mp4', asVoice: false })).toBe('video');
+        expect(resolveOutboundMediaType({ mediaPath: '/tmp/a.pdf', asVoice: false })).toBe('file');
+    });
+
+    it('resolveOutboundMediaType respects explicit mediaType="voice" even when asVoice is false', () => {
+        expect(resolveOutboundMediaType({ mediaPath: '/tmp/a.mp3', mediaType: 'voice', asVoice: false })).toBe('voice');
+    });
+
     it('returns safe fallback duration for unparseable mp3', async () => {
         const mediaPath = createTempFileWithExt(Buffer.from('not-an-mp3'), '.mp3');
 
@@ -124,19 +155,23 @@ describe('media-utils', () => {
     });
 
     it('returns actual duration for valid wav voice files', async () => {
-        const wavPath = createTempFileWithExt(createSilentWavBuffer(2500), '.wav');
+        const wavBuffer = createSilentWavBuffer(2500);
+        const wavPath = createTempFileWithExt(wavBuffer, '.wav');
+        mockLoadWebMedia.mockResolvedValueOnce({ buffer: wavBuffer, fileName: 'voice.wav' });
 
-        const durationMs = await getVoiceDurationMs(wavPath, 'voice');
+        const durationMs = await getVoiceDurationMs(wavPath, 'voice', undefined, rootsFor(wavPath));
 
         expect(durationMs).toBe(2500);
         fs.rmSync(path.dirname(wavPath), { recursive: true, force: true });
     });
 
     it('returns actual duration for ogg voice files via ffprobe', async () => {
-        const oggPath = createTempFileWithExt(Buffer.from('OggS'), '.ogg');
+        const oggBuffer = Buffer.from('OggS');
+        const oggPath = createTempFileWithExt(oggBuffer, '.ogg');
+        mockLoadWebMedia.mockResolvedValue({ buffer: oggBuffer, fileName: 'voice.ogg' });
         mockRunFfprobe.mockResolvedValueOnce('2.75\n');
 
-        const durationMs = await getVoiceDurationMs(oggPath, 'voice');
+        const durationMs = await getVoiceDurationMs(oggPath, 'voice', undefined, rootsFor(oggPath));
 
         expect(durationMs).toBe(2750);
         expect(mockRunFfprobe).toHaveBeenCalled();
@@ -144,14 +179,18 @@ describe('media-utils', () => {
     });
 
     it('uploads media and returns media_id on success', async () => {
-        const mediaPath = createTempFile(Buffer.from('hello world'));
+        const mediaContent = Buffer.from('hello world');
+        const mediaPath = createTempFile(mediaContent);
+        mockLoadWebMedia.mockResolvedValueOnce({ buffer: mediaContent, fileName: 'media.bin' });
         mockedAxiosPost.mockResolvedValueOnce({ data: { errcode: 0, media_id: 'media_123' } } as any);
 
         const result = await uploadMedia(
             { clientId: 'id', clientSecret: 'sec' } as any,
             mediaPath,
             'file',
-            vi.fn().mockResolvedValue('token_abc')
+            vi.fn().mockResolvedValue('token_abc'),
+            undefined,
+            rootsFor(mediaPath)
         );
 
         expect(result?.mediaId).toBe('media_123');
@@ -163,7 +202,9 @@ describe('media-utils', () => {
     });
 
     it('transcodes wav voice uploads to ogg before posting to DingTalk', async () => {
-        const wavPath = createTempFileWithExt(createSilentWavBuffer(1800), '.wav');
+        const wavBuffer = createSilentWavBuffer(1800);
+        const wavPath = createTempFileWithExt(wavBuffer, '.wav');
+        mockLoadWebMedia.mockResolvedValue({ buffer: wavBuffer, fileName: 'voice.wav' });
         mockedAxiosPost.mockResolvedValueOnce({ data: { errcode: 0, media_id: 'media_voice_ogg' } } as any);
         mockRunFfprobe.mockResolvedValueOnce('1.8\n');
         mockRunFfmpeg.mockImplementationOnce(async (args: string[]) => {
@@ -176,7 +217,9 @@ describe('media-utils', () => {
             { clientId: 'id', clientSecret: 'sec' } as any,
             wavPath,
             'voice',
-            vi.fn().mockResolvedValue('token_abc')
+            vi.fn().mockResolvedValue('token_abc'),
+            undefined,
+            rootsFor(wavPath)
         );
 
         expect(result?.mediaId).toBe('media_voice_ogg');
@@ -367,7 +410,9 @@ describe('media-utils', () => {
     });
 
     it('returns null when axios upload throws', async () => {
-        const mediaPath = createTempFile(Buffer.from('hello'));
+        const mediaContent = Buffer.from('hello');
+        const mediaPath = createTempFile(mediaContent);
+        mockLoadWebMedia.mockResolvedValueOnce({ buffer: mediaContent, fileName: 'media.bin' });
         const log = { error: vi.fn(), debug: vi.fn() };
         mockedAxiosPost.mockRejectedValueOnce({
             isAxiosError: true,
@@ -380,7 +425,8 @@ describe('media-utils', () => {
             mediaPath,
             'file',
             vi.fn().mockResolvedValue('token_abc'),
-            log as any
+            log as any,
+            rootsFor(mediaPath)
         );
 
         expect(mediaId).toBeNull();
@@ -420,31 +466,6 @@ describe('media-utils', () => {
         expect(result?.mediaId).toBe('media_sandbox_1');
         expect(mockLoadWebMedia).toHaveBeenCalledWith(sandboxPath, { localRoots: undefined });
         expect(mockedAxiosPost).toHaveBeenCalledTimes(1);
-    });
-
-    it('passes mediaLocalRoots to runtime media bridge', async () => {
-        const sandboxPath = '/workspace/output.pdf';
-        const fileContent = Buffer.from('pdf-data');
-        const localRoots = ['/workspace', '/tmp'];
-
-        mockLoadWebMedia.mockResolvedValueOnce({
-            buffer: fileContent,
-            fileName: 'output.pdf',
-            contentType: 'application/pdf',
-        });
-        mockedAxiosPost.mockResolvedValueOnce({ data: { errcode: 0, media_id: 'media_sandbox_2' } } as any);
-
-        const result = await uploadMedia(
-            { clientId: 'id', clientSecret: 'sec' } as any,
-            sandboxPath,
-            'file',
-            vi.fn().mockResolvedValue('token_abc'),
-            { debug: vi.fn() } as any,
-            { mediaLocalRoots: localRoots },
-        );
-
-        expect(result?.mediaId).toBe('media_sandbox_2');
-        expect(mockLoadWebMedia).toHaveBeenCalledWith(sandboxPath, { localRoots: localRoots });
     });
 
     it('returns null when loadWebMedia returns null (sandbox bridge failure)', async () => {

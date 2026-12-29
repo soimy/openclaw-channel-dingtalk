@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { listDingTalkAccountIds, resolveDingTalkAccount } from '../../src/types';
+import { listDingTalkAccountIds, resolveDingTalkAccount } from '../../src/platform/config';
 
-describe('types helpers', () => {
+describe('config onboarding helpers', () => {
     it('lists default and named account ids', () => {
         const cfg = {
             channels: {
@@ -88,6 +88,20 @@ describe('types helpers', () => {
         expect(account.bypassProxyForSend).toBe(true);
         expect(account.aicardDegradeMs).toBe(120000);
         expect(account.bypassProxyForSend).toBe(true);
+    });
+
+    it('inherits contextVisibility unless a named account overrides it', () => {
+        const cfg = {
+            channels: {
+                dingtalk: {
+                    contextVisibility: 'allowlist',
+                    accounts: { main: {}, backup: { contextVisibility: 'allowlist_quote' } },
+                },
+            },
+        };
+        expect(resolveDingTalkAccount(cfg, 'default').contextVisibility).toBe('allowlist');
+        expect(resolveDingTalkAccount(cfg, 'main').contextVisibility).toBe('allowlist');
+        expect(resolveDingTalkAccount(cfg, 'backup').contextVisibility).toBe('allowlist_quote');
     });
 
     it('does not copy verboseRealtimeStream onto resolved accounts', () => {

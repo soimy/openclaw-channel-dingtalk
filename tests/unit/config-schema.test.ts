@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DingTalkConfigSchema } from '../../src/config-schema';
+import { DingTalkConfigSchema } from '../../src/platform/config-schema';
 import { resolveCardStreamingMode } from '../../src/card/card-streaming-mode';
 
 describe('DingTalkConfigSchema', () => {
@@ -183,6 +183,60 @@ describe('DingTalkConfigSchema', () => {
         }) as { accounts: Record<string, { cardStreamingMode?: string }> };
 
         expect(parsed.accounts.main?.cardStreamingMode).toBeUndefined();
+    });
+
+    it('does not inject cardTaskProgress into parsed config when omitted', () => {
+        const parsed = DingTalkConfigSchema.parse({
+            clientId: 'id',
+            clientSecret: 'secret',
+        }) as { cardTaskProgress?: boolean };
+
+        expect(parsed.cardTaskProgress).toBeUndefined();
+    });
+
+    it('accepts an explicit cardTaskProgress override', () => {
+        const parsed = DingTalkConfigSchema.parse({
+            clientId: 'id',
+            clientSecret: 'secret',
+            cardTaskProgress: false,
+        }) as { cardTaskProgress?: boolean };
+
+        expect(parsed.cardTaskProgress).toBe(false);
+    });
+
+    it('does not inject cardTaskProgressRefresh into parsed config when omitted', () => {
+        const parsed = DingTalkConfigSchema.parse({
+            clientId: 'id',
+            clientSecret: 'secret',
+        }) as { cardTaskProgressRefresh?: string };
+
+        // An injected default would look like an account-level override and
+        // break channel-level inheritance in mergeAccountWithDefaults().
+        expect(parsed.cardTaskProgressRefresh).toBeUndefined();
+    });
+
+    it('accepts cardTaskProgressRefresh interval', () => {
+        const parsed = DingTalkConfigSchema.parse({
+            clientId: 'id',
+            clientSecret: 'secret',
+            cardTaskProgressRefresh: 'interval',
+        }) as { cardTaskProgressRefresh?: string };
+
+        expect(parsed.cardTaskProgressRefresh).toBe('interval');
+    });
+
+    it('does not inject account-level cardTaskProgressRefresh when omitted so accounts can inherit top-level behavior', () => {
+        const parsed = DingTalkConfigSchema.parse({
+            cardTaskProgressRefresh: 'interval',
+            accounts: {
+                main: {
+                    clientId: 'id',
+                    clientSecret: 'secret',
+                },
+            },
+        }) as { accounts: Record<string, { cardTaskProgressRefresh?: string }> };
+
+        expect(parsed.accounts.main?.cardTaskProgressRefresh).toBeUndefined();
     });
 
     it('accepts account-level cardStreamingMode override', () => {
@@ -440,6 +494,40 @@ describe('DingTalkConfigSchema', () => {
         expect(jsonSchema.properties?.proactivePermissionHint?.type).toBe('object');
         expect(jsonSchema.properties?.proactivePermissionHint?.properties?.enabled?.type).toBe('boolean');
         expect(jsonSchema.properties?.proactivePermissionHint?.properties?.cooldownHours?.type).toBe('integer');
+    });
+
+    it('validates gatewayCapabilities capability gates and rejects ambiguous empty allowlists', () => {
+        expect(
+            DingTalkConfigSchema.safeParse({
+                gatewayCapabilities: {
+                    tools: { docs: false, proactiveSend: true },
+                    docs: { allowedSpaceIds: ['spaceA'], allowedDocIds: ['docA'] },
+                    send: { allowedTargets: ['user:u1', 'group:g1'] },
+                },
+            }).success,
+        ).toBe(true);
+
+        // Unknown nested keys stay rejected so typos fail fast.
+        expect(
+            DingTalkConfigSchema.safeParse({ gatewayCapabilities: { tools: { doc: false } } }).success,
+        ).toBe(false);
+        // Empty allowlists are ambiguous, so they are rejected instead of silently disabling the restriction.
+        expect(
+            DingTalkConfigSchema.safeParse({ gatewayCapabilities: { docs: { allowedSpaceIds: [] } } }).success,
+        ).toBe(false);
+        expect(
+            DingTalkConfigSchema.safeParse({ gatewayCapabilities: { docs: { allowedDocIds: [] } } }).success,
+        ).toBe(false);
+        expect(
+            DingTalkConfigSchema.safeParse({ gatewayCapabilities: { docs: { allowedDocIds: [''] } } }).success,
+        ).toBe(false);
+        expect(
+            DingTalkConfigSchema.safeParse({ gatewayCapabilities: { send: { allowedTargets: [] } } }).success,
+        ).toBe(false);
+        // Send targets must be user:* / group:*.
+        expect(
+            DingTalkConfigSchema.safeParse({ gatewayCapabilities: { send: { allowedTargets: ['nope'] } } }).success,
+        ).toBe(false);
     });
 
 });

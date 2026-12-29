@@ -24,21 +24,34 @@
 | --- | --- | --- |
 | 创建卡片 | 1 | `createAndDeliver` |
 | 流式更新 | M | 次数取决于流式节奏 |
-| 最终完成 | 包含在最后一次流更新中 | `isFinalize=true` |
+| 关闭 content 流式生命周期 | 0-1 | 仅在打开过 content 实时流式时发送一次空 `content` + `isFinalize=true` |
+| 最终完成 | 1 | 通过 instances API 一次性写入 `blockList`、`content`、`flowStatus=3` |
 
-总成本约为 `1 + M`。
+总成本通常约为 `2 + M`；如果打开过 content 实时流式，额外增加一次生命周期关闭调用。
 
 ## 三种卡片流式策略对比
 
 以一次约 10 秒的 AI 回复为例：
 
-| 模式 | `streamAICard` 调用数 | 首 token 延迟 | 体验 |
+| 模式 | 卡片更新调用数 | 首 token 延迟 | 体验 |
 | --- | --- | --- | --- |
 | `off` | 约 10-15 次 | 约 1-1.5 秒 | 更新更少、成本更稳 |
 | `answer` | 约 15-25 次 | 约 300-800ms | 答案更流畅，成本中等 |
-| `all` | 约 25-35 次 | 约 300ms | 答案+思考都更实时，成本最高 |
+| `all` | 约 25-35 次 | 约 300ms | 答案片段实时预览，思考/工具块也更实时，成本最高 |
 
-`cardStreamInterval` 会影响 `answer` / `all` 下的调用频率：间隔越小，`streamAICard` 调用通常越多。
+`cardStreamInterval` 会影响 `answer` / `all` 下的调用频率：间隔越小，卡片更新调用通常越多。
+
+## 长任务进度块的额外调用
+
+卡片模式下，超过 10 秒的长任务会启用「任务进度块」（见 [AI 卡片](../features/ai-card.md)）。默认 `cardTaskProgressRefresh: "heartbeat"`：
+
+- 10 秒内结束的任务：0 次额外调用
+- 超过 10 秒的任务：出现时 1 次，之后每 30 秒 1 次 `updateAICardBlockList`（例如 5 分钟任务约 11 次）
+- 工具事件只更新内存中的步数，不额外触发卡片更新；这些变化随下一次 30 秒刷新一起落盘，因此工具密集任务也不会抬高调用量
+
+改用 `cardTaskProgressRefresh: "interval"` 会让每次可关联的工具事件都推送一次，调用量随工具调用次数增长（仍受 `cardStreamInterval` 节流，默认约 1 秒 1 次），换来更及时的步数/耗时。工具密集的长任务建议保留默认值。
+
+可用 `cardTaskProgress: false` 关闭；显式设置 `cardStreamingMode: "off"` 时默认也是关闭的。
 
 ## 推荐策略
 

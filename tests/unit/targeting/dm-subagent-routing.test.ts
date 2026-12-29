@@ -1,37 +1,65 @@
 /**
- * Tests for DM (direct message) @mention-based sub-agent routing.
+ * Tests for @mention-based message routing (resolveMessageTarget) and the
+ * helpers that act on its decision: dispatchSubAgents, sendUnmatchedAgentNotice,
+ * and buildAgentSessionKey.
  *
- * extractMessageContent already parses @name tokens from text-type messages
- * and populates atMentions — this applies to both group and DM messages.
- * Removing the !isGroup guard in resolveSubAgentRoute is sufficient to
- * enable sub-agent routing in DMs without duplicating the extraction logic.
+ * extractMessageContent parses @name tokens from text-type messages and
+ * populates atMentions for both group and DM messages, so resolveMessageTarget
+ * needs no isGroup guard to enable sub-agent routing in DMs.
  */
 
+import type { OpenClawConfig } from "openclaw/plugin-sdk/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { extractMessageContent } from "../../../src/messaging/message-utils";
+import { sendBySession } from "../../../src/messaging/send-service";
 import { resolveAtAgents } from "../../../src/targeting/agent-name-matcher";
 import {
   buildAgentSessionKey,
   dispatchSubAgents,
   HostRoutingHelperUnavailableError,
-  resolveSubAgentRoute,
+  resolveMessageTarget,
+  sendUnmatchedAgentNotice,
 } from "../../../src/targeting/agent-routing";
-import { extractMessageContent } from "../../../src/message-utils";
-import { sendBySession } from "../../../src/send-service";
-import type { OpenClawConfig } from "openclaw/plugin-sdk/core";
-import type { DingTalkConfig, DingTalkInboundMessage, Logger, MessageContent } from "../../../src/types";
+import type { DingTalkConfig, DingTalkInboundMessage, Logger } from "../../../src/platform/types";
 
-vi.mock("../../../src/send-service", () => ({
+vi.mock("../../../src/messaging/send-service", () => ({
   sendBySession: vi.fn(),
 }));
 
+const runtimeShared = vi.hoisted(() => ({
+  getDingTalkRuntime: vi.fn(),
+}));
+
+vi.mock("../../../src/platform/runtime", () => ({
+  getDingTalkRuntime: runtimeShared.getDingTalkRuntime,
+}));
+
 const KNOWN_COMMANDS = new Set([
-  "/new", "/stop", "/clear", "/compact", "/reasoning", "/model",
-  "/config", "/session", "/session-alias", "/whoami", "/whereami",
-  "/help", "/status", "/tools", "/reset", "/think", "/verbose",
-  "/bash", "/activation", "/agents", "/restart", "/usage",
+  "/new",
+  "/stop",
+  "/clear",
+  "/compact",
+  "/reasoning",
+  "/model",
+  "/config",
+  "/session",
+  "/session-alias",
+  "/whoami",
+  "/whereami",
+  "/help",
+  "/status",
+  "/tools",
+  "/reset",
+  "/think",
+  "/verbose",
+  "/bash",
+  "/activation",
+  "/agents",
+  "/restart",
+  "/usage",
 ]);
 
-vi.mock("openclaw/plugin-sdk/command-auth", () => ({
+vi.mock("openclaw/plugin-sdk/command-auth-native", () => ({
   maybeResolveTextAlias: (raw: string) => {
     const trimmed = raw.trim().toLowerCase();
     if (!trimmed.startsWith("/")) return null;
@@ -124,52 +152,160 @@ describe("DM sub-agent @mention routing", () => {
   });
 });
 
-describe("resolveSubAgentRoute in DM", () => {
+describe("resolveMessageTarget", () => {
+  it("returns 'default' for messages without @mentions", () => {
+    const result = resolveMessageTarget({
+      extractedContent: { text: "你好", messageType: "text" },
+      cfg,
+      isGroup: false,
+    });
+
+    expect(result).toEqual({ kind: "default" });
+  });
+
+  it("returns 'default' for /learn commands even with an @mention", () => {
+    const result = resolveMessageTarget({
+      extractedContent: {
+        text: "/learn list",
+        messageType: "text",
+        atMentions: [{ name: "agent-alpha" }],
+      },
+      cfg,
+      isGroup: false,
+    });
+
+    expect(result).toEqual({ kind: "default" });
+  });
+
+  it("routes normal @mention messages to subagent-content", () => {
+    const result = resolveMessageTarget({
+      extractedContent: {
+        text: "@agent-alpha 你好",
+        messageType: "text",
+        atMentions: [{ name: "agent-alpha" }],
+      },
+      cfg,
+      isGroup: false,
+    });
+
+    expect(result.kind).toBe("subagent-content");
+    if (result.kind === "subagent-content") {
+      expect(result.matchedAgents.map((a) => a.agentId)).toEqual(["agent-alpha"]);
+      expect(result.hasInvalidAgentNames).toBe(false);
+    }
+  });
+
+  it("reports an unmatched agent name as subagent-content with no matches", () => {
+    const result = resolveMessageTarget({
+      extractedContent: {
+        text: "@nonexistent 你好",
+        messageType: "text",
+        atMentions: [{ name: "nonexistent" }],
+      },
+      cfg,
+      isGroup: false,
+    });
+
+    expect(result).toEqual({
+      kind: "subagent-content",
+      matchedAgents: [],
+      unmatchedNames: ["nonexistent"],
+      hasInvalidAgentNames: true,
+    });
+  });
+
+  it.each([
+    ["/new", "/new"],
+    ["/stop", "/stop"],
+    ["/reasoning stream", "/reasoning stream"],
+    ["/session-alias show", "/session-alias show"],
+  ])("routes '@agent %s' to subagent-command with the @mention stripped", (input, expected) => {
+    const result = resolveMessageTarget({
+      extractedContent: {
+        text: `@agent-alpha ${input}`,
+        messageType: "text",
+        atMentions: [{ name: "agent-alpha" }],
+      },
+      cfg,
+      isGroup: false,
+    });
+
+    expect(result).toEqual({
+      kind: "subagent-command",
+      agent: expect.objectContaining({ agentId: "agent-alpha" }),
+      commandText: expected,
+    });
+  });
+
+  it("routes group @agent slash commands to subagent-command", () => {
+    const result = resolveMessageTarget({
+      extractedContent: {
+        text: "@agent-alpha /new",
+        messageType: "text",
+        atMentions: [{ name: "agent-alpha" }],
+        atUserDingtalkIds: [],
+      },
+      cfg,
+      isGroup: true,
+    });
+
+    expect(result).toEqual({
+      kind: "subagent-command",
+      agent: expect.objectContaining({ agentId: "agent-alpha" }),
+      commandText: "/new",
+    });
+  });
+
+  it("falls back to a subagent-content notice when a slash command @mentions an unknown agent", () => {
+    const result = resolveMessageTarget({
+      extractedContent: {
+        text: "@nonexistent /new",
+        messageType: "text",
+        atMentions: [{ name: "nonexistent" }],
+      },
+      cfg,
+      isGroup: false,
+    });
+
+    expect(result).toEqual({
+      kind: "subagent-content",
+      matchedAgents: [],
+      unmatchedNames: ["nonexistent"],
+      hasInvalidAgentNames: true,
+    });
+  });
+});
+
+describe("sendUnmatchedAgentNotice", () => {
   const mockedSendBySession = vi.mocked(sendBySession);
 
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it("does not include atUserId in DM fallback notice", async () => {
-    const extractedContent: MessageContent = {
-      text: "@nonexistent 你好",
-      messageType: "text",
-      atMentions: [{ name: "nonexistent" }],
-    };
-
-    const result = await resolveSubAgentRoute({
-      extractedContent,
-      cfg,
+  it("does not include atUserId in the DM fallback notice", async () => {
+    await sendUnmatchedAgentNotice({
+      unmatchedNames: ["nonexistent"],
       isGroup: false,
+      senderId: "user-001",
       dingtalkConfig,
       sessionWebhook: "https://session.webhook",
-      senderId: "user-001",
       log,
     });
 
-    expect(result).toBeNull();
     expect(mockedSendBySession).toHaveBeenCalledTimes(1);
     const options = mockedSendBySession.mock.calls[0]?.[3] as Record<string, unknown>;
     expect(options).toMatchObject({ log });
     expect(options).not.toHaveProperty("atUserId");
   });
 
-  it("keeps atUserId in group fallback notice", async () => {
-    const extractedContent: MessageContent = {
-      text: "@nonexistent 你好",
-      messageType: "text",
-      atMentions: [{ name: "nonexistent" }],
-      atUserDingtalkIds: [],
-    };
-
-    await resolveSubAgentRoute({
-      extractedContent,
-      cfg,
+  it("@s the sender back in the group fallback notice", async () => {
+    await sendUnmatchedAgentNotice({
+      unmatchedNames: ["nonexistent"],
       isGroup: true,
+      senderId: "user-001",
       dingtalkConfig,
       sessionWebhook: "https://session.webhook",
-      senderId: "user-001",
       log,
     });
 
@@ -177,92 +313,19 @@ describe("resolveSubAgentRoute in DM", () => {
     expect(options).toMatchObject({ log, atUserId: "user-001" });
   });
 
-  it("skips sub-agent routing for /learn commands in DM", async () => {
-    const extractedContent: MessageContent = {
-      text: "/learn list",
-      messageType: "text",
-      atMentions: [{ name: "agent-alpha" }],
-    };
+  it("swallows sendBySession failures", async () => {
+    mockedSendBySession.mockRejectedValueOnce(new Error("network error"));
 
-    const result = await resolveSubAgentRoute({
-      extractedContent,
-      cfg,
-      isGroup: false,
-      dingtalkConfig,
-      sessionWebhook: "https://session.webhook",
-      senderId: "user-001",
-      log,
-    });
-
-    expect(result).toBeNull();
-    expect(mockedSendBySession).not.toHaveBeenCalled();
-  });
-
-  it.each(["/new", "/stop", "/clear", "/compact", "/reasoning stream", "/reasoning on", "/model", "/config", "/session", "/whoami", "/whereami", "/session-alias show", "/session-alias clear"])(
-    "skips sub-agent routing for slash command '%s' with @mention",
-    async (command) => {
-      const extractedContent: MessageContent = {
-        text: `@agent-alpha ${command}`,
-        messageType: "text",
-        atMentions: [{ name: "agent-alpha" }],
-      };
-
-      const result = await resolveSubAgentRoute({
-        extractedContent,
-        cfg,
+    await expect(
+      sendUnmatchedAgentNotice({
+        unmatchedNames: ["nonexistent"],
         isGroup: false,
+        senderId: "user-001",
         dingtalkConfig,
         sessionWebhook: "https://session.webhook",
-        senderId: "user-001",
         log,
-      });
-
-      expect(result).toBeNull();
-      expect(mockedSendBySession).not.toHaveBeenCalled();
-    },
-  );
-
-  it("skips sub-agent routing for slash commands in group chat", async () => {
-    const extractedContent: MessageContent = {
-      text: "/new",
-      messageType: "text",
-      atMentions: [{ name: "agent-alpha" }],
-      atUserDingtalkIds: [],
-    };
-
-    const result = await resolveSubAgentRoute({
-      extractedContent,
-      cfg,
-      isGroup: true,
-      dingtalkConfig,
-      sessionWebhook: "https://session.webhook",
-      senderId: "user-001",
-      log,
-    });
-
-    expect(result).toBeNull();
-    expect(mockedSendBySession).not.toHaveBeenCalled();
-  });
-
-  it("still routes to sub-agent for normal @mention messages", async () => {
-    const extractedContent: MessageContent = {
-      text: "@agent-alpha 你好",
-      messageType: "text",
-      atMentions: [{ name: "agent-alpha" }],
-    };
-
-    const result = await resolveSubAgentRoute({
-      extractedContent,
-      cfg,
-      isGroup: false,
-      dingtalkConfig,
-      sessionWebhook: "https://session.webhook",
-      senderId: "user-001",
-      log,
-    });
-
-    expect(result).not.toBeNull();
-    expect(result?.matchedAgents[0]?.agentId).toBe("agent-alpha");
+      }),
+    ).resolves.toBeUndefined();
   });
 });
 
@@ -326,9 +389,18 @@ describe("dispatchSubAgents", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    runtimeShared.getDingTalkRuntime.mockReturnValue({
+      channel: {
+        routing: {
+          buildAgentSessionKey: ({ agentId }: { agentId: string }) => `session-${agentId}`,
+        },
+      },
+    });
   });
 
   it("surfaces helper-missing warnings from a typed routing error instead of message sniffing", async () => {
+    runtimeShared.getDingTalkRuntime.mockReturnValue({ channel: { routing: {} } });
+    const handleMessage = vi.fn().mockResolvedValue(undefined);
     await dispatchSubAgents({
       matchedAgents: [{ agentId: "agent-alpha", matchedName: "Alpha助手", matchSource: "name" }],
       cfg,
@@ -349,9 +421,8 @@ describe("dispatchSubAgents", () => {
         text: "@Alpha助手 你好",
         messageType: "text",
       },
-      handleMessage: vi.fn().mockRejectedValue(
-        new HostRoutingHelperUnavailableError("host helper unavailable without mentioning the old symbol"),
-      ),
+      sessionPeer: { kind: "group", peerId: "cid_group_1" },
+      handleMessage,
       downloadMedia: vi.fn().mockResolvedValue(null),
       log,
     });
@@ -365,9 +436,12 @@ describe("dispatchSubAgents", () => {
         log,
       }),
     );
+    expect(handleMessage).not.toHaveBeenCalled();
   });
 
   it("sends the helper-missing warning only once when multiple agents hit the same host limitation", async () => {
+    runtimeShared.getDingTalkRuntime.mockReturnValue({ channel: { routing: {} } });
+    const handleMessage = vi.fn().mockResolvedValue(undefined);
     await dispatchSubAgents({
       matchedAgents: [
         { agentId: "agent-alpha", matchedName: "Alpha助手", matchSource: "name" },
@@ -391,9 +465,8 @@ describe("dispatchSubAgents", () => {
         text: "@Alpha助手 @Beta助手 你好",
         messageType: "text",
       },
-      handleMessage: vi.fn().mockRejectedValue(
-        new HostRoutingHelperUnavailableError("host helper unavailable without mentioning the old symbol"),
-      ),
+      sessionPeer: { kind: "group", peerId: "cid_group_1" },
+      handleMessage,
       downloadMedia: vi.fn().mockResolvedValue(null),
       log,
     });
@@ -408,5 +481,150 @@ describe("dispatchSubAgents", () => {
         log,
       }),
     );
+    expect(handleMessage).not.toHaveBeenCalled();
+  });
+
+  it("threads commandText into subAgentOptions and drops the response prefix for targeted commands", async () => {
+    const handleMessage = vi.fn().mockResolvedValue(undefined);
+
+    await dispatchSubAgents({
+      matchedAgents: [{ agentId: "agent-alpha", matchedName: "Alpha助手", matchSource: "name" }],
+      commandText: "/new",
+      cfg,
+      accountId: "main",
+      data: {
+        msgtype: "text",
+        text: { content: "@Alpha助手 /new" },
+        conversationType: "1",
+        conversationId: "cid_dm_1",
+        senderId: "user-001",
+        chatbotUserId: "bot-001",
+        msgId: "msg-cmd",
+        createAt: Date.now(),
+      } as DingTalkInboundMessage,
+      dingtalkConfig,
+      sessionWebhook: "https://session.webhook",
+      extractedContent: {
+        text: "@Alpha助手 /new",
+        messageType: "text",
+      },
+      sessionPeer: { kind: "direct", peerId: "user-001" },
+      handleMessage,
+      downloadMedia: vi.fn().mockResolvedValue(null),
+      log,
+    });
+
+    expect(handleMessage).toHaveBeenCalledTimes(1);
+    expect(handleMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        subAgentOptions: {
+          agentId: "agent-alpha",
+          responsePrefix: "",
+          matchedName: "Alpha助手",
+          commandText: "/new",
+        },
+        routeOverride: {
+          agentId: "agent-alpha",
+          sessionKey: "session-agent-alpha",
+          mainSessionKey: "",
+        },
+      }),
+    );
+  });
+
+  it("propagates inboundQueueEligible=true to each recursive sub-agent handler", async () => {
+    // Round-2 review on PR #592: the previous dispatchSubAgents recursive
+    // call did not carry inboundQueueEligible, so @子Agent messages never
+    // entered the handler-owned queue on the sub-agent's own session key
+    // and still hit reply-session conflicts when the sub-agent was busy.
+    // Verify the flag now reaches every recursive handleMessage invocation.
+    const handleMessage = vi.fn().mockResolvedValue(undefined);
+
+    await dispatchSubAgents({
+      matchedAgents: [
+        { agentId: "agent-alpha", matchedName: "Alpha助手", matchSource: "name" },
+        { agentId: "agent-beta", matchedName: "Beta助手", matchSource: "name" },
+      ],
+      cfg,
+      accountId: "main",
+      data: {
+        msgtype: "text",
+        text: { content: "@Alpha助手 @Beta助手 hi" },
+        conversationType: "1",
+        conversationId: "cid_dm_propagation",
+        senderId: "user-001",
+        chatbotUserId: "bot-001",
+        msgId: "msg-propagate",
+        createAt: Date.now(),
+      } as DingTalkInboundMessage,
+      dingtalkConfig,
+      sessionWebhook: "https://session.webhook",
+      extractedContent: {
+        text: "@Alpha助手 @Beta助手 hi",
+        messageType: "text",
+      },
+      sessionPeer: { kind: "direct", peerId: "user-001" },
+      handleMessage,
+      downloadMedia: vi.fn().mockResolvedValue(null),
+      log,
+      inboundQueueEligible: true,
+    });
+
+    expect(handleMessage).toHaveBeenCalledTimes(2);
+    for (const call of handleMessage.mock.calls) {
+      expect(call[0].inboundQueueEligible).toBe(true);
+      // Recursive handlers must start with the queue-handled guard unset;
+      // the first handler pass performs access control and route resolution
+      // before re-entering the queued continuation with this flag true.
+      expect(call[0].inboundQueueHandled).toBeFalsy();
+    }
+    // Each recursive handler must also carry its own resolved sub-agent
+    // route, so the queue (when entered) serializes on the per-agent
+    // sessionKey instead of the parent conversation key.
+    expect(handleMessage.mock.calls[0]?.[0]).toMatchObject({
+      routeOverride: { agentId: "agent-alpha", sessionKey: "session-agent-alpha" },
+    });
+    expect(handleMessage.mock.calls[1]?.[0]).toMatchObject({
+      routeOverride: { agentId: "agent-beta", sessionKey: "session-agent-beta" },
+    });
+  });
+
+  it("preserves legacy default (inboundQueueEligible omitted) for synthetic callers", async () => {
+    // Synthetic callers (e.g. ask-user reinjection) do not opt into the
+    // handler-owned queue. dispatchSubAgents must not silently flip the
+    // flag on for them.
+    const handleMessage = vi.fn().mockResolvedValue(undefined);
+
+    await dispatchSubAgents({
+      matchedAgents: [{ agentId: "agent-alpha", matchedName: "Alpha助手", matchSource: "name" }],
+      cfg,
+      accountId: "main",
+      data: {
+        msgtype: "text",
+        text: { content: "@Alpha助手 hi" },
+        conversationType: "1",
+        conversationId: "cid_dm_legacy",
+        senderId: "user-001",
+        chatbotUserId: "bot-001",
+        msgId: "msg-legacy",
+        createAt: Date.now(),
+      } as DingTalkInboundMessage,
+      dingtalkConfig,
+      sessionWebhook: "https://session.webhook",
+      extractedContent: {
+        text: "@Alpha助手 hi",
+        messageType: "text",
+      },
+      sessionPeer: { kind: "direct", peerId: "user-001" },
+      handleMessage,
+      downloadMedia: vi.fn().mockResolvedValue(null),
+      log,
+      // inboundQueueEligible intentionally omitted
+    });
+
+    expect(handleMessage).toHaveBeenCalledTimes(1);
+    expect(handleMessage.mock.calls[0]?.[0]).toMatchObject({
+      inboundQueueEligible: undefined,
+    });
   });
 });

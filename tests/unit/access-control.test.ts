@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isSenderAllowed, isSenderGroupAllowed, normalizeAllowFrom, resolveGroupAccess } from '../../src/access-control';
+import { isSenderAllowed, isSenderGroupAllowed, normalizeAllowFrom, resolveGroupAccess } from '../../src/platform/access-control';
 
 describe('access-control', () => {
     it('normalizes allowFrom entries and strips dingtalk prefixes', () => {
@@ -18,6 +18,12 @@ describe('access-control', () => {
         expect(isSenderAllowed({ allow: strictAllow, senderId: 'user_a' })).toBe(true);
         expect(isSenderAllowed({ allow: strictAllow, senderId: 'other' })).toBe(false);
         expect(isSenderAllowed({ allow: wildcardAllow, senderId: 'whatever' })).toBe(true);
+    });
+
+    it('blocks senders for an empty allowlist', () => {
+        const emptyAllow = normalizeAllowFrom([]);
+
+        expect(isSenderAllowed({ allow: emptyAllow, senderId: 'user_a' })).toBe(false);
     });
 
     it('checks group allow list with case-insensitive comparison', () => {

@@ -36,7 +36,7 @@ vi.mock('node:dns/promises', () => ({
     lookup: dnsLookupMock,
 }));
 
-vi.mock('../../src/auth', () => ({
+vi.mock('../../src/platform/auth', () => ({
     getAccessToken: getAccessTokenMock,
 }));
 
@@ -113,8 +113,8 @@ describe('actions.send mediaUrl redirect integration', () => {
             expect.objectContaining({
                 ok: true,
                 to: 'cidA1B2C3',
-                mediaType: 'image',
                 messageId: 'proactive_1',
+                result: { processQueryKey: 'proactive_1' },
             })
         );
         expect(getAccessTokenMock).toHaveBeenCalledTimes(2);

@@ -1,11 +1,10 @@
-import type { MessageRecord } from "../message-context-store";
-import type { Logger, QuotedRef } from "../types";
+import type { Logger, QuotedRef } from "../platform/types";
+import type { MessageRecord } from "./message-context-store";
 import { resolveQuotedRecord } from "./quoted-ref";
 
 const DEFAULT_MAX_DEPTH = 3;
 const DEFAULT_PER_HOP_BODY_LIMIT = 1200;
 const DEFAULT_TOTAL_BODY_LIMIT = 3600;
-const QUOTED_CHAIN_ENTRY_SENDER_ID = Symbol("quotedChainEntrySenderId");
 
 export interface QuotedChainEntry {
   depth: number;
@@ -30,10 +29,6 @@ export interface QuotedRuntimePreview {
   messageType?: string;
   senderId?: string;
 }
-
-type QuotedChainEntryInternal = QuotedChainEntry & {
-  [QUOTED_CHAIN_ENTRY_SENDER_ID]?: string;
-};
 
 function normalizePositiveInteger(value: number | undefined, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0
@@ -141,7 +136,7 @@ function buildChainEntry(params: {
     return null;
   }
   const body = truncateBody(resolveRecordBody(params.record), limit);
-  const entry: QuotedChainEntryInternal = {
+  return {
     depth: params.depth,
     direction: params.record.direction,
     messageType: deriveMessageType(params.record),
@@ -149,19 +144,6 @@ function buildChainEntry(params: {
     body,
     createdAt: params.record.createdAt,
   };
-  if (typeof params.record.senderId === "string" && params.record.senderId.trim()) {
-    Object.defineProperty(entry, QUOTED_CHAIN_ENTRY_SENDER_ID, {
-      value: params.record.senderId.trim(),
-      enumerable: false,
-      configurable: false,
-      writable: false,
-    });
-  }
-  return entry;
-}
-
-export function getQuotedChainEntrySenderId(entry: QuotedChainEntry): string | undefined {
-  return (entry as QuotedChainEntryInternal)[QUOTED_CHAIN_ENTRY_SENDER_ID];
 }
 
 export function resolveQuotedRuntimeContext(params: {
@@ -171,6 +153,7 @@ export function resolveQuotedRuntimeContext(params: {
   quotedRef?: QuotedRef;
   firstRecord?: MessageRecord | null;
   firstPreview?: QuotedRuntimePreview;
+  isChainSenderAllowed?: (senderId?: string) => boolean;
   log?: Logger;
   maxDepth?: number;
   perHopBodyLimit?: number;
@@ -196,7 +179,7 @@ export function resolveQuotedRuntimeContext(params: {
   let currentRecord = params.firstRecord ?? null;
 
   for (let depth = 1; depth <= maxDepth && currentQuotedRef; depth += 1) {
-    if (depth > 1 || !currentRecord) {
+    if (depth > 1 || params.firstRecord === undefined) {
       currentRecord = resolveQuotedRecord({
         storePath: params.storePath,
         accountId: params.accountId,
@@ -206,6 +189,15 @@ export function resolveQuotedRuntimeContext(params: {
       });
     }
     if (!currentRecord) {
+      break;
+    }
+    // The caller authorizes the explicit quote before restoring its media.
+    if (
+      depth > 1 &&
+      currentRecord.direction === "inbound" &&
+      params.isChainSenderAllowed &&
+      !params.isChainSenderAllowed(currentRecord.senderId)
+    ) {
       break;
     }
     if (!firstResolvedRecord) {

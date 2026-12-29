@@ -1,4 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createCardExtensionHost } from "../unit/fixtures/card-extension-host";
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const shared = vi.hoisted(() => ({
     connectMock: vi.fn(),
@@ -12,7 +16,9 @@ const shared = vi.hoisted(() => ({
     clientGetEndpointMock: vi.fn(),
     clientConnectMock: vi.fn(),
     clientDisconnectMock: vi.fn(),
+    listSessionEntriesMock: vi.fn(),
     dwClientConfig: undefined as any,
+    storePath: undefined as string | undefined,
 }));
 
 vi.mock('openclaw/plugin-sdk/core', () => ({
@@ -50,7 +56,7 @@ vi.mock('dingtalk-stream', () => ({
     },
 }));
 
-vi.mock('../../src/connection-manager', () => ({
+vi.mock('../../src/gateway/connection-manager', () => ({
     ConnectionManager: class {
         connect: () => Promise<void>;
         waitForStop: () => Promise<void>;
@@ -67,8 +73,8 @@ vi.mock('../../src/connection-manager', () => ({
     },
 }));
 
-vi.mock('../../src/utils', async () => {
-    const actual = await vi.importActual<typeof import('../../src/utils')>('../../src/utils');
+vi.mock('../../src/shared/utils', async () => {
+    const actual = await vi.importActual<typeof import('../../src/shared/utils')>('../../src/shared/utils');
     return {
         ...actual,
         cleanupOrphanedTempFiles: shared.cleanupOrphanedTempFilesMock,
@@ -78,6 +84,15 @@ vi.mock('../../src/utils', async () => {
 });
 
 import { dingtalkPlugin } from '../../src/channel';
+import { clearPeerIdRegistry, resolveOriginalPeerId } from '../../src/targeting/peer-id-registry';
+import { setDingTalkRuntime } from '../../src/platform/runtime';
+import {
+    clearTargetDirectoryStateCache,
+    upsertObservedGroupTarget,
+    upsertObservedUserTarget,
+} from '../../src/targeting/target-directory-store';
+
+let cardHost: ReturnType<typeof createCardExtensionHost>;
 
 const startGatewayAccount = (ctx: any): Promise<any> => dingtalkPlugin.gateway!.startAccount!(ctx as any);
 
@@ -95,6 +110,7 @@ function createStartContext(abortSignal?: AbortSignal) {
     return {
         ctx: {
             cfg: {},
+            channelRuntime: cardHost.channelRuntime,
             account: {
                 accountId: 'main',
                 config: { clientId: 'ding_id', clientSecret: 'ding_secret' },
@@ -118,6 +134,7 @@ function createStartContext(abortSignal?: AbortSignal) {
 
 describe('gateway.startAccount lifecycle', () => {
     beforeEach(() => {
+        cardHost = createCardExtensionHost();
         shared.connectMock.mockReset();
         shared.waitForStopMock.mockReset();
         shared.stopMock.mockReset();
@@ -129,14 +146,38 @@ describe('gateway.startAccount lifecycle', () => {
         shared.clientGetEndpointMock.mockReset();
         shared.clientConnectMock.mockReset();
         shared.clientDisconnectMock.mockReset();
+        shared.listSessionEntriesMock.mockReset();
         shared.dwClientConfig = undefined;
+        shared.storePath = undefined;
 
         shared.connectMock.mockResolvedValue(undefined);
         shared.waitForStopMock.mockResolvedValue(undefined);
         shared.isConnectedMock.mockReturnValue(true);
         shared.clientGetEndpointMock.mockResolvedValue(undefined);
         shared.clientConnectMock.mockResolvedValue(undefined);
+        shared.listSessionEntriesMock.mockReturnValue([]);
         shared.resolvePluginDebugLogMock.mockImplementation(({ baseLog }: any) => baseLog);
+        setDingTalkRuntime({
+            config: { current: () => ({}) },
+            agent: {
+                session: {
+                    listSessionEntries: shared.listSessionEntriesMock,
+                },
+            },
+            channel: {
+                session: {
+                    resolveStorePath: () => shared.storePath,
+                },
+            },
+        } as any);
+        clearPeerIdRegistry();
+        clearTargetDirectoryStateCache();
+    });
+
+    afterEach(() => {
+        if (shared.storePath) {
+            rmSync(shared.storePath, { recursive: true, force: true });
+        }
     });
 
     it('fails fast when abortSignal is already aborted before start', async () => {
@@ -173,6 +214,124 @@ describe('gateway.startAccount lifecycle', () => {
         }));
         expect(shared.stopMock).toHaveBeenCalledTimes(1);
         expect(setStatusCalls.some((s) => s.running === false && s.lastStopAt !== null)).toBe(true);
+    });
+
+    it('restores case-sensitive peer IDs from the persisted target directory', async () => {
+        shared.storePath = mkdtempSync(join(tmpdir(), 'dingtalk-peer-registry-'));
+        upsertObservedGroupTarget({
+            storePath: shared.storePath,
+            accountId: 'main',
+            conversationId: 'CidGroup+AbC',
+        });
+        upsertObservedUserTarget({
+            storePath: shared.storePath,
+            accountId: 'main',
+            senderId: 'UnionUser+XyZ',
+            staffId: 'StaffUser+XyZ',
+        });
+        clearPeerIdRegistry();
+        clearTargetDirectoryStateCache();
+
+        await startGatewayAccount(createStartContext().ctx);
+
+        expect(resolveOriginalPeerId('cidgroup+abc')).toBe('CidGroup+AbC');
+        expect(resolveOriginalPeerId('unionuser+xyz')).toBe('UnionUser+XyZ');
+        expect(resolveOriginalPeerId('staffuser+xyz')).toBe('StaffUser+XyZ');
+    });
+
+    it('migrates historical sessions from configured agents into the target directory', async () => {
+        shared.storePath = mkdtempSync(join(tmpdir(), 'dingtalk-peer-registry-'));
+        shared.listSessionEntriesMock.mockImplementation(({ agentId }: { agentId: string }) =>
+            agentId === 'agent-alpha'
+                ? [
+                    {
+                        sessionKey: 'agent:agent-alpha:dingtalk:group:cidlegacy+abc',
+                        entry: {
+                            sessionId: 'legacy-session',
+                            updatedAt: 1000,
+                            lastChannel: 'dingtalk',
+                            lastAccountId: 'main',
+                            lastTo: 'cidLegacy+AbC',
+                        },
+                    },
+                ]
+                : [],
+        );
+        const { ctx } = createStartContext();
+        ctx.cfg = {
+            agents: {
+                list: [
+                    { id: 'main', default: true },
+                    { id: 'agent-alpha' },
+                ],
+            },
+        } as any;
+
+        await startGatewayAccount(ctx);
+
+        expect(shared.listSessionEntriesMock).toHaveBeenCalledWith({
+            agentId: 'agent-alpha',
+            storePath: shared.storePath,
+            readConsistency: 'latest',
+        });
+        expect(resolveOriginalPeerId('cidlegacy+abc')).toBe('cidLegacy+AbC');
+
+        clearPeerIdRegistry();
+        clearTargetDirectoryStateCache();
+        shared.listSessionEntriesMock.mockReturnValue([]);
+        await startGatewayAccount(ctx);
+
+        expect(resolveOriginalPeerId('cidlegacy+abc')).toBe('cidLegacy+AbC');
+    });
+
+    it('skips historical sessions without an account ID', async () => {
+        shared.storePath = mkdtempSync(join(tmpdir(), 'dingtalk-peer-registry-'));
+        shared.listSessionEntriesMock.mockReturnValue([
+            {
+                sessionKey: 'agent:main:dingtalk:group:cidunscoped+abc',
+                entry: {
+                    sessionId: 'unscoped-session',
+                    updatedAt: 1000,
+                    lastChannel: 'dingtalk',
+                    lastTo: 'cidUnscoped+AbC',
+                },
+            },
+        ]);
+
+        await startGatewayAccount(createStartContext().ctx);
+
+        expect(resolveOriginalPeerId('cidunscoped+abc')).toBe('cidunscoped+abc');
+    });
+
+    it('migrates sessions that only carry the canonical delivery state', async () => {
+        shared.storePath = mkdtempSync(join(tmpdir(), 'dingtalk-peer-registry-'));
+        shared.listSessionEntriesMock.mockReturnValue([
+            {
+                sessionKey: 'agent:main:dingtalk:group:cidcanonical+abc',
+                entry: {
+                    sessionId: 'canonical-session',
+                    updatedAt: 1000,
+                    delivery: {
+                        kind: 'external',
+                        route: { channel: 'dingtalk', accountId: 'main' },
+                        context: {
+                            channel: 'dingtalk',
+                            accountId: 'main',
+                            to: 'cidCanonical+AbC',
+                        },
+                        origin: {
+                            provider: 'dingtalk',
+                            surface: 'dingtalk',
+                            from: 'cidCanonical+AbC',
+                        },
+                    },
+                },
+            },
+        ]);
+
+        await startGatewayAccount(createStartContext().ctx);
+
+        expect(resolveOriginalPeerId('cidcanonical+abc')).toBe('cidCanonical+AbC');
     });
 
     it('handles abort signal by stopping connection manager and setting stopped status', async () => {
@@ -251,4 +410,29 @@ describe('gateway.startAccount lifecycle', () => {
         expect(ctx.log.error).toHaveBeenCalledWith(expect.stringContaining('[DingTalk][ConnectionError][connect.websocket]'));
         expect(ctx.log.error).toHaveBeenCalledWith(expect.stringContaining('wss-open-connection.dingtalk.com'));
     });
+    it('binds extension transport to connection state and releases it on stop', async () => {
+        const { ctx } = createStartContext();
+        const result = await startGatewayAccount(ctx as any);
+        const transport = cardHost.getTransport('main');
+        expect(transport?.isConnected()).toBe(true);
+        shared.connectionConfig.onStateChange('DISCONNECTED');
+        expect(transport?.isConnected()).toBe(false);
+        shared.connectionConfig.onStateChange('CONNECTED');
+        expect(transport?.isConnected()).toBe(true);
+        result.stop();
+        expect(transport?.isConnected()).toBe(false);
+        expect(cardHost.getTransport('main')).toBeUndefined();
+    });
+
+    it('does not reuse stale host connectivity before the new client connects', async () => {
+        const { ctx } = createStartContext();
+        (ctx.getStatus() as any).connected = true;
+        shared.connectMock.mockImplementation(async () => {
+            expect(cardHost.getTransport('main')?.isConnected()).toBe(false);
+            throw new Error('connection unavailable');
+        });
+        await expect(startGatewayAccount(ctx as any)).rejects.toThrow('connection unavailable');
+        expect(cardHost.getTransport('main')).toBeUndefined();
+    });
+
 });

@@ -30,8 +30,10 @@
 - [消息类型支持](features/message-types.md)
 - [回复模式](features/reply-modes.md)
 - [AI 卡片](features/ai-card.md)
+- [表单互动卡片](features/form-interactive-card.md)
 - [钉钉文档 API](features/dingtalk-docs-api.md)
 - [反馈学习](features/feedback-learning.md)
+- [/btw 旁路问答](features/btw.md)
 - [多 Agent 与多机器人绑定](features/multi-agent-bindings.md)
 - [@多助手路由](features/at-agent-routing.md)
 

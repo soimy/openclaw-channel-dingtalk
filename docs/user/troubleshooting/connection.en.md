@@ -60,6 +60,8 @@ For a multi-account setup:
 pwsh -File scripts/dingtalk-connection-check.ps1 -Config ~/.openclaw/openclaw.json -AccountId main
 ```
 
+If `clientSecret` is configured as a SecretInput reference, the connection check scripts do not read secret files on behalf of the plugin. Resolve the real secret in your current shell and pass it explicitly with `--client-id` / `--client-secret` or `-ClientId` / `-ClientSecret`. The plugin runtime still resolves SecretInput values from the configured source.
+
 ## Credential Resolution Rules
 
 Both scripts follow the same order:
@@ -208,11 +210,26 @@ If you open an issue, include:
 - the output of one of the connection-check scripts
 - whether you are using default account config or a named `accountId`
 
+## Plugin Not Loading After Install
+
+If `openclaw plugins list` shows `dingtalk` but the plugin fails to load or gateway logs show a missing runtime entry error, check:
+
+- For ClawHub/npm installs: the published package should include compiled `dist/index.js` (v3.6.2+). If you see `expected ./dist/index.js`, report an issue — the package may be from an older release.
+- For local source installs: you must run `pnpm run build` before `openclaw plugins install -l .`. OpenClaw 2026.5.x requires the compiled runtime entry; source-only installs will fail.
+- For local development: after pulling code changes, always run `pnpm run build` then `openclaw gateway restart` before real-device testing.
+
+## Group Chat Replies Not Reaching Users
+
+If group chat replies appear as empty cards or fallback markdown messages instead of the expected reply:
+
+- Confirm plugin version is v3.6.2 or later. OpenClaw 2026.5.7+ defaults group chat `visibleReplies=message_tool`, which can redirect DingTalk card/markdown finals to the message tool path. The plugin overrides this in v3.6.2+ (PR #553, PR #565).
+- No additional configuration is needed — the override is automatic.
+
 ## Related Files
 
 - `scripts/dingtalk-connection-check.sh`
 - `scripts/dingtalk-connection-check.ps1`
-- `src/connection-manager.ts`
+- `src/gateway/connection-manager.ts`
 - `README.md`
 Proxy notes:
 - Scripts inherit HTTP_PROXY / HTTPS_PROXY / NO_PROXY from your environment.

@@ -1,24 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const shared = vi.hoisted(() => ({
-    finishStoppedAICardMock: vi.fn().mockResolvedValue(undefined),
-    hideCardStopButtonMock: vi.fn().mockResolvedValue(undefined),
-    getAccessTokenMock: vi.fn().mockResolvedValue('mock-token'),
+    finalizeStoppedAICardMock: vi.fn().mockResolvedValue(undefined),
     updateCardVariablesMock: vi.fn().mockResolvedValue(200),
     dispatchDingTalkCardStopCommandMock: vi.fn().mockResolvedValue({ ok: true }),
 }));
 
-vi.mock('../../src/card-service', () => ({
-    finishStoppedAICard: shared.finishStoppedAICardMock,
-    hideCardStopButton: shared.hideCardStopButtonMock,
+vi.mock('../../src/card/card-service', () => ({
+    finalizeStoppedAICard: shared.finalizeStoppedAICardMock,
 }));
 
-vi.mock('../../src/auth', () => ({
-    getAccessToken: shared.getAccessTokenMock,
-}));
-
-vi.mock('../../src/card-callback-service', async (importOriginal) => {
-    const orig = await importOriginal<typeof import('../../src/card-callback-service')>();
+vi.mock('../../src/card/card-callback-service', async (importOriginal) => {
+    const orig = await importOriginal<typeof import('../../src/card/card-callback-service')>();
     return {
         ...orig,
         updateCardVariables: shared.updateCardVariablesMock,
@@ -37,14 +30,12 @@ import {
     resolveCardRun,
     attachCardRunController,
 } from '../../src/card/card-run-registry';
-import { AICardStatus } from '../../src/types';
+import { AICardStatus } from '../../src/platform/types';
 
 describe('card-action-handler', () => {
     beforeEach(() => {
         clearCardRunRegistryForTest();
-        shared.finishStoppedAICardMock.mockResolvedValue(undefined);
-        shared.hideCardStopButtonMock.mockResolvedValue(undefined);
-        shared.getAccessTokenMock.mockResolvedValue('mock-token');
+        shared.finalizeStoppedAICardMock.mockResolvedValue(undefined);
         shared.updateCardVariablesMock.mockResolvedValue(200);
         shared.dispatchDingTalkCardStopCommandMock.mockResolvedValue({ ok: true });
     });
@@ -73,6 +64,7 @@ describe('card-action-handler', () => {
         attachCardRunController('track_1', controller);
 
         const result = await handleCardAction({
+            payload: {},
             analysis: {
                 summary: 'btn_stop',
                 actionId: 'btn_stop',
@@ -98,12 +90,10 @@ describe('card-action-handler', () => {
                 clickerUserId: 'user_abc',
             }),
         );
-        expect(shared.finishStoppedAICardMock).toHaveBeenCalledTimes(1);
-        const stoppedContent = shared.finishStoppedAICardMock.mock.calls[0][1];
-        expect(stoppedContent).toContain('partial output...');
-        expect(stoppedContent).toContain('已停止');
-        expect(shared.hideCardStopButtonMock).toHaveBeenCalledTimes(1);
-        expect(shared.hideCardStopButtonMock.mock.calls[0][0]).toBe('track_1');
+        expect(shared.finalizeStoppedAICardMock).toHaveBeenCalledTimes(1);
+        const finalizeOptions = shared.finalizeStoppedAICardMock.mock.calls[0][1];
+        expect(finalizeOptions.previousContent).toContain('partial output...');
+        expect(finalizeOptions.reason).toBe('⏹️ 已停止');
         expect(isCardRunStopRequested('track_1')).toBe(true);
         expect(resolveCardRun('track_1')).toBeTruthy();
     });
@@ -125,6 +115,7 @@ describe('card-action-handler', () => {
         });
 
         const result = await handleCardAction({
+            payload: {},
             analysis: {
                 summary: 'btn_stop',
                 actionId: 'btn_stop',
@@ -140,7 +131,7 @@ describe('card-action-handler', () => {
 
         expect(result.handled).toBe(true);
         expect(shared.dispatchDingTalkCardStopCommandMock).not.toHaveBeenCalled();
-        expect(shared.finishStoppedAICardMock).toHaveBeenCalledTimes(1);
+        expect(shared.finalizeStoppedAICardMock).toHaveBeenCalledTimes(1);
         expect(isCardRunStopRequested('track_queued')).toBe(true);
     });
 
@@ -161,6 +152,7 @@ describe('card-action-handler', () => {
         });
 
         const result = await handleCardAction({
+            payload: {},
             analysis: {
                 summary: 'btn_stop',
                 actionId: 'btn_stop',
@@ -176,12 +168,13 @@ describe('card-action-handler', () => {
 
         expect(result.handled).toBe(true);
         expect(shared.dispatchDingTalkCardStopCommandMock).not.toHaveBeenCalled();
-        expect(shared.finishStoppedAICardMock).not.toHaveBeenCalled();
+        expect(shared.finalizeStoppedAICardMock).not.toHaveBeenCalled();
         expect(resolveCardRun('track_stopped')).toBeTruthy();
     });
 
     it('returns handled=false for non-stop action ids', async () => {
         const result = await handleCardAction({
+            payload: {},
             analysis: {
                 summary: 'feedback_up',
                 actionId: 'feedback_up',
@@ -212,6 +205,7 @@ describe('card-action-handler', () => {
         });
 
         const result = await handleCardAction({
+            payload: {},
             analysis: {
                 summary: 'btn_stop',
                 actionId: 'btn_stop',
@@ -226,7 +220,7 @@ describe('card-action-handler', () => {
 
         expect(result.handled).toBe(true);
         expect(shared.dispatchDingTalkCardStopCommandMock).not.toHaveBeenCalled();
-        expect(shared.finishStoppedAICardMock).not.toHaveBeenCalled();
+        expect(shared.finalizeStoppedAICardMock).not.toHaveBeenCalled();
         expect(isCardRunStopRequested('track_group')).toBe(false);
     });
 
@@ -247,6 +241,7 @@ describe('card-action-handler', () => {
         });
 
         const result = await handleCardAction({
+            payload: {},
             analysis: {
                 summary: 'btn_stop',
                 actionId: 'btn_stop',
@@ -261,7 +256,7 @@ describe('card-action-handler', () => {
 
         expect(result.handled).toBe(true);
         expect(shared.dispatchDingTalkCardStopCommandMock).not.toHaveBeenCalled();
-        expect(shared.finishStoppedAICardMock).not.toHaveBeenCalled();
+        expect(shared.finalizeStoppedAICardMock).not.toHaveBeenCalled();
         expect(isCardRunStopRequested('track_nouser')).toBe(false);
     });
 
@@ -288,6 +283,7 @@ describe('card-action-handler', () => {
         attachCardRunController('track_err', controller);
 
         const result = await handleCardAction({
+            payload: {},
             analysis: {
                 summary: 'btn_stop',
                 actionId: 'btn_stop',
@@ -301,6 +297,6 @@ describe('card-action-handler', () => {
         });
 
         expect(result.handled).toBe(true);
-        expect(shared.finishStoppedAICardMock).toHaveBeenCalledTimes(1);
+        expect(shared.finalizeStoppedAICardMock).toHaveBeenCalledTimes(1);
     });
 });

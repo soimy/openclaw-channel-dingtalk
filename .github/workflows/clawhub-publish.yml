@@ -4,7 +4,7 @@ on:
     workflow_dispatch:
         inputs:
             tag:
-                description: Existing git tag to publish, for example v3.5.0
+                description: Existing git tag to publish, for example v3.8.0.
                 required: true
                 type: string
     push:
@@ -21,12 +21,17 @@ concurrency:
 jobs:
     publish:
         runs-on: ubuntu-latest
-        timeout-minutes: 20
+        # Above the 2400s `--wait-timeout` below: a shorter job timeout would kill
+        # the wait before the CLI can report a terminal publication state.
+        timeout-minutes: 50
         permissions:
             contents: read
 
         steps:
-            - name: Checkout
+            # Publishing is not gated on a ClawHub security audit. Run the audit
+            # first when you want a verdict: `.github/workflows/clawhub-audit.yml`
+            # (manual dispatch) or `scripts/clawhub-audit-local.mjs` (local tree).
+            - name: Checkout the release tag
               uses: actions/checkout@v4
               with:
                   ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
@@ -44,19 +49,35 @@ jobs:
             - name: Install dependencies
               run: pnpm install --frozen-lockfile
 
-            - name: Resolve publish mode and verify version
+            - name: Resolve the release commit and verify the version
               id: release
               shell: bash
               env:
                   TARGET_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
               run: |
                   set -euo pipefail
-                  TAG="${TARGET_TAG}"
-                  RAW_VERSION="${TAG#v}"
-                  CLAWHUB_TAG="latest"
-                  PACKAGE_VERSION="$(node -p "require('./package.json').version")"
 
-                  if [[ "$RAW_VERSION" != "$PACKAGE_VERSION" ]]; then
+                  TAG="${TARGET_TAG}"
+                  if [[ -z "${TAG}" ]]; then
+                    echo "::error::A tag is required. Set the 'tag' input or push a tag."
+                    exit 1
+                  fi
+
+                  # Re-read the tag from the remote instead of trusting the local
+                  # checkout, then peel it: an annotated tag resolves to a tag
+                  # object, so `^{commit}` is what makes the comparison meaningful.
+                  git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+                  RELEASE_COMMIT="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+                  CHECKOUT_COMMIT="$(git rev-parse HEAD)"
+
+                  if [[ "${RELEASE_COMMIT}" != "${CHECKOUT_COMMIT}" ]]; then
+                    echo "::error::Checked out ${CHECKOUT_COMMIT} but tag ${TAG} points at ${RELEASE_COMMIT}; refusing to publish a tree that does not match the tag."
+                    exit 1
+                  fi
+
+                  RAW_VERSION="${TAG#v}"
+                  PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+                  if [[ "${RAW_VERSION}" != "${PACKAGE_VERSION}" ]]; then
                     echo "Tag version and package version are not synchronized."
                     echo "tag: ${TAG}"
                     echo "expected package.json version: ${RAW_VERSION}"
@@ -64,15 +85,18 @@ jobs:
                     exit 1
                   fi
 
-                  if [[ "$RAW_VERSION" =~ -beta(\.|$) ]]; then
+                  CLAWHUB_TAG="latest"
+                  if [[ "${RAW_VERSION}" =~ -beta(\.|$) ]]; then
                     CLAWHUB_TAG="beta"
                   fi
 
-                  echo "Version check passed: ${TAG} -> ${PACKAGE_VERSION} (ClawHub tag: ${CLAWHUB_TAG})"
+                  echo "release_commit=${RELEASE_COMMIT}" >> "$GITHUB_OUTPUT"
                   echo "clawhub_tag=${CLAWHUB_TAG}" >> "$GITHUB_OUTPUT"
+                  echo "Version check passed: ${TAG} -> ${PACKAGE_VERSION} (ClawHub tag: ${CLAWHUB_TAG})"
+                  echo "Release commit: ${RELEASE_COMMIT}"
 
             - name: Install ClawHub CLI
-              run: npm install --global clawhub@0.9.0
+              run: npm install --global clawhub@0.23.3
 
             - name: Authenticate ClawHub CLI
               env:
@@ -99,6 +123,12 @@ jobs:
             - name: Run tests
               run: pnpm test
 
+            - name: Build runtime package
+              run: pnpm run build
+
+            - name: Verify package runtime output
+              run: pnpm run pack:check
+
             - name: Publish package to ClawHub
               env:
                   CLAWHUB_CONFIG_PATH: ${{ runner.temp }}/clawhub-config.json
@@ -107,13 +137,43 @@ jobs:
                   CLAWHUB_TAGS: ${{ steps.release.outputs.clawhub_tag }}
                   SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
                   GITHUB_REPOSITORY: ${{ github.repository }}
-                  GITHUB_SHA: ${{ github.sha }}
+                  RELEASE_COMMIT: ${{ steps.release.outputs.release_commit }}
               run: |
                   set -euo pipefail
 
+                  # Without `--wait` the CLI returns as soon as ClawHub queues the
+                  # release (publicationStatus=pending), so the step would report
+                  # success while `GET /versions/<version>` still answers 404. The
+                  # wait makes the exit code the publication verdict: blocked,
+                  # failed, expired and timeout all come back non-zero.
                   clawhub package publish . \
                     --tags "${CLAWHUB_TAGS}" \
+                    --wait \
+                    --wait-timeout 2400 \
                     --source-repo "${GITHUB_REPOSITORY}" \
-                    --source-commit "${GITHUB_SHA}" \
+                    --source-commit "${RELEASE_COMMIT}" \
                     --source-ref "${SOURCE_REF}" \
-                    --source-path "."
+                    --source-path "." \
+                    --json | tee publish.json
+
+                  # The wait is the contract, but assert the terminal status it is
+                  # supposed to produce: if a future CLI drops the `--wait`
+                  # semantics this turns back into a fire-and-forget publish, and
+                  # that regression must fail here rather than ship a green run.
+                  node -e "
+                    const { readFileSync } = require('node:fs');
+                    const raw = readFileSync('publish.json', 'utf8');
+                    const start = raw.indexOf('{');
+                    const end = raw.lastIndexOf('}');
+                    if (start === -1 || end <= start) {
+                      console.error('::error::ClawHub publish produced no JSON result to verify.');
+                      process.exit(1);
+                    }
+                    const { publicationStatus } = JSON.parse(raw.slice(start, end + 1));
+                    if (publicationStatus !== 'published') {
+                      console.error('::error::ClawHub did not reach a published release (publicationStatus=' + JSON.stringify(publicationStatus ?? null) + ').');
+                      process.exit(1);
+                    }
+                    console.log('ClawHub publicationStatus: published');
+                  "
+                  echo "ClawHub published the release for ${RELEASE_COMMIT}."
