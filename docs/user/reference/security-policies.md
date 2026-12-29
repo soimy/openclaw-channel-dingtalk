@@ -18,7 +18,15 @@
 | `learningAllowManualGlobalRules` | 关闭 | 允许写入 owner 的 account 级规则，并让其注入 prompt、强制精确回复（绕过模型）；关闭时 `/learn global` 直接被拒 | 保持关闭；改用显式作用域的 `/learn targets`、`/learn target-set apply` |
 | `mediaUrlAllowlist` | 未配置 | 远程媒体下载范围（默认已拒绝内网与本地地址） | 需要时才显式配置 |
 
-插件的 manifest（`openclaw.plugin.json`）为上述字段声明了 `default`，因此即使不阅读源码，也能从元数据读出默认状态。
+表中列出的是频道级默认值。多账号配置中，`channels.dingtalk.accounts.<id>` 逐项继承频道的 `dmPolicy` 和 `groupPolicy`。例如，频道要求私聊配对，某个账号只设置了 `groupPolicy: "disabled"`，该账号的私聊仍需配对。
+
+配置向导为新账号预选频道的私聊和群聊策略。接受预选值会保留继承关系，之后修改频道策略仍会生效。已有的账号级策略继续以该账号的设置为准。
+
+多账号模式下，向导只修改所选账号的策略。编辑默认账号时，向导会更新对应的账号条目（通常是 `accounts.default`），其他账号的权限不变。仅使用顶层凭据的单账号配置仍写入频道顶层。
+
+通过向导或 `openclaw channels add` 新增账号条目时，请提供该机器人的 Client ID 和 Client Secret。仅修改显示名不会新建账号或启用已停用的账号。编辑已有账号时，请使用配置中的原始账号 ID。
+
+升级时请检查账号配置中是否已写入 `"open"`。显式填写的值会覆盖频道策略。要恢复继承，请删除对应的账号级字段，并确认频道级策略符合预期。两级都未设置时，该项默认为 `open`。
 
 > **升级注意（破坏性变更）**：`gatewayCapabilities.tools.docs` / `tools.proactiveSend` 的默认值由 `true` 改为 `false`。升级后如需继续使用 docs 或主动发送 RPC，必须显式开启对应开关；`dingtalk-connector.status` 与 `probe` 不受影响。
 
@@ -45,8 +53,41 @@
 ## 私聊策略 `dmPolicy`
 
 - `open`：任何人都可以私聊机器人
-- `pairing`：新用户需通过配对码验证
+- `pairing`：允许显式 `allowFrom` 名单中的用户，或已获宿主配对批准的当前钉钉账号用户；其他用户收到配对码后被拦截，批准后需重新发送消息
 - `allowlist`：只有白名单用户可用
+
+### 配对审批与升级
+
+`pairing` 通过 OpenClaw 的原生配对接口读取批准名单、创建请求。未批准消息（含 `/stop`、`/new`、`/model`、`/learn` 等命令）不会进入 agent、会话控制或媒体处理。批准名单读取失败或宿主 pairing API 不可用时拒绝本次消息，即使发送者出现在显式 `allowFrom` 中也不会放行。
+
+配对提示按账号、用户和当前配对码记录发送结果。同一配对码发送成功后不重复提示；发送失败后，至少等待 60 秒，再由用户的新消息触发重试，不会后台自动发送。并发消息只触发一次发送；换码后重新提示，获批或命中显式名单后清除该用户的提示状态。提示失败、重试或限频期间，未批准消息仍被拦截。
+
+提示状态仅保存在当前进程内，一小时后按需清理，最多保留 1000 组账号 / 用户；满载时优先淘汰已结束且不在失败冷却期内的旧记录，全部发送中或等待失败冷却时则暂缓新增提示。重启或缓存淘汰后，同一待批准请求可能再提示一次。这不修改宿主请求、批准记录或 owner 配置。
+
+管理员在运行 OpenClaw 的主机上查看并批准请求：
+
+```bash
+openclaw pairing list dingtalk --account <accountId>
+openclaw pairing approve dingtalk <code> --account <accountId>
+```
+
+单账号默认 `<accountId>` 为 `default`；多账号使用 `channels.dingtalk.accounts` 中对应的账号 ID。请求和批准均按渠道、账号隔离，不跨账号或渠道复用；同一账号内不同 agent / session 使用相同准入规则。插件准入检查不会修改 owner 配置，owner 控制仍由 `commands.ownerAllowFrom` 决定。私聊配对名单不放宽群聊策略，也不用于 `dmPolicy: "allowlist"`。
+
+**审批前请核对宿主版本和 owner 名单。** 当 `commands.ownerAllowFrom` 为空时，OpenClaw 2026.8.1 的 `pairing approve` 会将首位获批用户写入 owner 名单，2026.12.16 则仅在指定 `--owner` 时执行此操作。可用 `openclaw pairing approve --help` 核对本机选项。若只想批准普通私聊用户，请先配置正确的 owner 名单，审批时不要加 `--owner`。
+
+显式 `allowFrom` 与当前账号批准名单取并集，沿用现有用户 ID 前缀及大小写匹配规则。`allowFrom: ["*"]` 表示管理员主动开放所有私聊来源，会免除逐用户配对；需要审批新用户时不要配置 `*`。
+
+**升级注意**：此前版本的 `pairing` 未实际校验批准状态。修复后，曾被错误放行的用户不会自动获批；管理员需审批真实配对请求，或将受信任用户显式加入 `allowFrom`。现有 `open`、`allowlist` 和群聊策略的行为保持不变。本实现使用最低支持宿主 OpenClaw `2026.8.1` 已提供的 runtime pairing API。
+
+### 多账号 ID 与批准隔离
+
+宿主 pairing 存储和审批 CLI 会对账号 ID 去除首尾空白并转为小写。因此 `Main` / `main`、`primary` / `primary ` 不能代表不同机器人；否则会共享批准名单。插件现在在配置校验、账号枚举 / 解析、启动和入站时拒绝这类配置，并在错误中列出原始冲突键和共享的 pairing 键。空字符串或纯空白账号 ID 也会被拒绝；即使配置了显式 `allowFrom` 或停用了冲突账号，也不能跳过身份检查。
+
+顶层配置了凭据时，其隐式 `default` 也参与检查，因此不能再有 `Default` 或 ` default ` 这样的独立账号。精确的 `accounts.default` 仍是顶层默认账号的配置覆盖，继续按原规则继承设置，不算第二个账号，也不会重复枚举。没有碰撞的原始 ID 保持原样，不会被插件自动改名；CLI 的 `--account` 仍按宿主规则解释。
+
+SDK 调用中的 `accountId: null` 与省略参数都表示未指定账号，显式空字符串 / 纯空白仍会被拒绝。没有顶层凭据时，合法的单个 `accounts.Default` 或 `accounts[" default "]` 会作为内部默认查询使用的实际原始键，避免状态接口额外生成一个未配置的 `default` 别名；多账号中存在该默认键时也遵循同一规则。调用方显式传入的未配置归一化别名仍被拒绝，默认选择不会合并身份或绕过碰撞校验。
+
+**冲突配置迁移**：由管理员为受影响的不同机器人选择真正不同的 pairing 键（如 `bot-primary` / `bot-secondary`），在新账号作用域下重新审批受信任用户。仅调整大小写 / 空白不会创建新的批准边界；旧共享批准数据也无法证明原先应归属哪一个机器人，不要直接复制或自动继承它。插件不会重命名账号、合并身份，或修改 / 删除 / 迁移既有批准数据。对合法且无冲突配置，原有私聊并集授权及群聊策略不变。
 
 ## 群聊策略 `groupPolicy`
 
