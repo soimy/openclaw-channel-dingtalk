@@ -69,8 +69,15 @@ export type GroupAccessParams = {
   allowFrom?: string[]; // legacy fallback
 };
 
+export function resolveGroupAllowFrom(
+  { groups, groupAllowFrom }: Pick<GroupAccessParams, "groups" | "groupAllowFrom">,
+  groupId: string,
+): string[] | undefined {
+  return groups?.[groupId]?.groupAllowFrom ?? groups?.["*"]?.groupAllowFrom ?? groupAllowFrom;
+}
+
 export function resolveGroupAccess(params: GroupAccessParams): GroupAccessResult {
-  const { groupPolicy, groupId, senderId, groups, groupAllowFrom, allowFrom } = params;
+  const { groupPolicy, groupId, senderId, groups, allowFrom } = params;
 
   // Step 1: disabled → block all
   if (groupPolicy === "disabled") {
@@ -97,10 +104,7 @@ export function resolveGroupAccess(params: GroupAccessParams): GroupAccessResult
   }
 
   // Step 3: Sender check
-  // Priority: per-group > wildcard > top-level
-  const perGroupAllowFrom = groups?.[groupId]?.groupAllowFrom;
-  const wildcardAllowFrom = groups?.["*"]?.groupAllowFrom;
-  const effectiveAllowFrom = perGroupAllowFrom ?? wildcardAllowFrom ?? groupAllowFrom;
+  const effectiveAllowFrom = resolveGroupAllowFrom(params, groupId);
 
   if (effectiveAllowFrom == null) {
     return { allowed: true, legacyFallback: legacyFallback || undefined };

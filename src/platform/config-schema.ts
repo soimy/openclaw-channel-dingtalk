@@ -94,7 +94,7 @@ const DingTalkAccountConfigShape = {
   /** Default disabled. Enabling `all` allows learned displayName lookup but may misroute on stale or duplicate names and is available to all callers until upstream exposes requester authz context. */
   displayNameResolution: z.enum(["disabled", "all"]).optional().default("disabled"),
 
-  /** Controls how much supplemental host context remains visible to the reply runtime. `allowlist_quote` is the safest advanced mode when only explicit quotes or replies should remain visible. */
+  /** Group quote visibility. Only the explicit quote is exempt in allowlist_quote mode. */
   contextVisibility: ContextVisibilitySchema.optional(),
 
   /** Allowed remote media download hosts, IPs, or CIDRs for media fetches. */

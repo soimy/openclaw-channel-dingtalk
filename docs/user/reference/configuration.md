@@ -15,7 +15,7 @@
 | `groupAllowFrom` | string[] | - | 群聊发送者白名单 |
 | `groups` | object | - | 群级配置 |
 | `displayNameResolution` | string | `disabled` | 是否允许基于本地目录做显示名解析 |
-| `contextVisibility` | string | 宿主默认值 | 是否限制宿主补充上下文、引用上下文与历史上下文的可见性 |
+| `contextVisibility` | string | `all` | 控制插件向宿主提供的群聊引用、引用链和引用附件 |
 | `bypassProxyForSend` | boolean | `false` | 发送链路是否绕过全局代理 |
 | `learningEnabled` | boolean | `false` | 是否开启学习信号采集 |
 | `learningAutoApply` | boolean | `false` | 是否自动注入学习结果 |
@@ -123,18 +123,19 @@ SecretInput 对象字段：
 
 ## 关于 `contextVisibility`
 
-- `all`：沿用宿主当前的补充上下文行为
-- `allowlist`：只保留宿主 allowlist 范围内的补充上下文
-- `allowlist_quote`：优先保留显式引用 / 回复上下文，同时过滤额外补充上下文
+在 `channels.dingtalk.contextVisibility` 设置默认模式。多账号部署可以用 `channels.dingtalk.accounts.<accountId>.contextVisibility` 单独覆盖。该设置只影响插件恢复的群聊引用内容，私聊行为保持不变，也不会清除宿主已有的会话历史。
 
-如果你只想让模型看到“用户明确引用的那条消息”，通常 `allowlist_quote` 是最稳妥的高级模式。
+| 模式 | 当前成员直接引用的消息 | 再往前的引用链 |
+| --- | --- | --- |
+| `all` | 保留 | 按已有深度和长度限制恢复 |
+| `allowlist` | 仅在能确认发送者在群发送者白名单内时保留 | 逐条检查群成员发言，遇到不在名单内或身份不明的发送者即停止 |
+| `allowlist_quote` | 保留，包括名单外成员的消息和可恢复的附件 | 与 `allowlist` 相同，只有直接引用享有例外 |
 
-它和 `displayNameResolution` 的职责不同：
+插件依次查找 `groups.<conversationId>.groupAllowFrom`、`groups["*"].groupAllowFrom`、账号生效的 `groupAllowFrom`，使用第一个已设置的名单。私聊 `allowFrom` 不参与判断。未配置群发送者名单时，限制模式下的群成员发言无法通过名单检查。链中的机器人回复可以保留，但仍需检查它引用的上一条群成员发言。
 
-- `contextVisibility` 控制“宿主把多少上下文送进 reply runtime”
-- `displayNameResolution` 控制“插件是否允许根据本地学习目录解析群名或显示名”
+例如，甲发消息，乙引用甲。管理员把甲移出名单后，丙再引用仍在名单内的乙。在两种限制模式下，插件都会保留乙的消息，并在甲处停止。即使更早的消息来自名单内成员，插件也不会跳过甲继续回溯。
 
-前者影响模型可见上下文，后者影响目标解析与投递安全；两者不要混用。
+直接引用被过滤时，插件也会跳过该引用的图片、文件和文档恢复。当前成员自己发送的正文和附件仍按原流程处理。两种限制模式下，如果文字回复的正文为空且钉钉提供了引用预览，插件用 `[引用消息]` 作为正文占位，避免把预览当成当前成员发出的命令。只有消息 ID、没有正文和预览时，插件会忽略这条空回复。
 
 ## 关于 `ackReaction`
 

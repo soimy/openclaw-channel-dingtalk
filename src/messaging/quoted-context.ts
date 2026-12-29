@@ -153,6 +153,7 @@ export function resolveQuotedRuntimeContext(params: {
   quotedRef?: QuotedRef;
   firstRecord?: MessageRecord | null;
   firstPreview?: QuotedRuntimePreview;
+  isChainSenderAllowed?: (senderId?: string) => boolean;
   log?: Logger;
   maxDepth?: number;
   perHopBodyLimit?: number;
@@ -178,7 +179,7 @@ export function resolveQuotedRuntimeContext(params: {
   let currentRecord = params.firstRecord ?? null;
 
   for (let depth = 1; depth <= maxDepth && currentQuotedRef; depth += 1) {
-    if (depth > 1 || !currentRecord) {
+    if (depth > 1 || params.firstRecord === undefined) {
       currentRecord = resolveQuotedRecord({
         storePath: params.storePath,
         accountId: params.accountId,
@@ -188,6 +189,15 @@ export function resolveQuotedRuntimeContext(params: {
       });
     }
     if (!currentRecord) {
+      break;
+    }
+    // The caller authorizes the explicit quote before restoring its media.
+    if (
+      depth > 1 &&
+      currentRecord.direction === "inbound" &&
+      params.isChainSenderAllowed &&
+      !params.isChainSenderAllowed(currentRecord.senderId)
+    ) {
       break;
     }
     if (!firstResolvedRecord) {

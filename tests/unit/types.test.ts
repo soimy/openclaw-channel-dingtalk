@@ -90,6 +90,20 @@ describe('config onboarding helpers', () => {
         expect(account.bypassProxyForSend).toBe(true);
     });
 
+    it('inherits contextVisibility unless a named account overrides it', () => {
+        const cfg = {
+            channels: {
+                dingtalk: {
+                    contextVisibility: 'allowlist',
+                    accounts: { main: {}, backup: { contextVisibility: 'allowlist_quote' } },
+                },
+            },
+        };
+        expect(resolveDingTalkAccount(cfg, 'default').contextVisibility).toBe('allowlist');
+        expect(resolveDingTalkAccount(cfg, 'main').contextVisibility).toBe('allowlist');
+        expect(resolveDingTalkAccount(cfg, 'backup').contextVisibility).toBe('allowlist_quote');
+    });
+
     it('does not copy verboseRealtimeStream onto resolved accounts', () => {
         const cfg = {
             channels: {

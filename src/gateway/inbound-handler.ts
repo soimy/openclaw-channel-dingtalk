@@ -67,6 +67,7 @@ import {
   normalizeAllowFrom,
   isSenderAllowed,
   resolveGroupAccess,
+  resolveGroupAllowFrom,
 } from "../platform/access-control";
 import { getAccessToken } from "../platform/auth";
 import {
@@ -169,77 +170,6 @@ const sessionReasoningLevelCache = new Map<
 // is atomic from the caller's perspective.
 const cardCreationInFlight = new Set<string>();
 type ReplyMode = "card" | "markdown";
-
-function resolveQuotedContextAllowFrom(
-  config: DingTalkConfig,
-  groupId: string,
-): string[] | undefined {
-  const groupConfig = resolveGroupConfig(config, groupId);
-  return groupConfig?.groupAllowFrom ?? config.groupAllowFrom;
-}
-
-function resolveQuotedVisibilitySenderId(params: {
-  quotedSenderId?: string;
-  currentSenderId: string;
-  currentSenderOriginalId: string;
-}): string | undefined {
-  const quotedSenderId = (params.quotedSenderId || "").trim();
-  if (!quotedSenderId) {
-    return undefined;
-  }
-  if (quotedSenderId === params.currentSenderOriginalId) {
-    return params.currentSenderId;
-  }
-  return quotedSenderId;
-}
-
-function filterQuotedRuntimeContext(params: {
-  context: ReturnType<typeof resolveQuotedRuntimeContext>;
-  config: DingTalkConfig;
-  isDirect: boolean;
-  groupId: string;
-  quotedSenderId?: string;
-  currentSenderId: string;
-  currentSenderOriginalId: string;
-}): ReturnType<typeof resolveQuotedRuntimeContext> {
-  const {
-    context,
-    config,
-    isDirect,
-    groupId,
-    quotedSenderId,
-    currentSenderId,
-    currentSenderOriginalId,
-  } = params;
-  if (!context || isDirect) {
-    return context;
-  }
-
-  const mode = config.contextVisibility || "all";
-  if (mode === "all") {
-    return context;
-  }
-
-  const allow = normalizeAllowFrom(resolveQuotedContextAllowFrom(config, groupId));
-  const senderId = resolveQuotedVisibilitySenderId({
-    quotedSenderId,
-    currentSenderId,
-    currentSenderOriginalId,
-  });
-  const senderAllowed =
-    allow.hasEntries && !!senderId ? isSenderAllowed({ allow, senderId }) : false;
-
-  if (senderAllowed) {
-    return context;
-  }
-  if (mode === "allowlist_quote") {
-    return {
-      ...context,
-      untrustedContext: undefined,
-    };
-  }
-  return null;
-}
 
 function readSessionReasoningLevel(params: {
   storePath?: string;
@@ -675,12 +605,25 @@ async function handleDingTalkMessageInner(params: HandleDingTalkMessageParams): 
     return;
   }
 
-  // Shallow copy: only .text is reassigned below; nested arrays (atMentions, mediaTypes) are read-only downstream.
+  // Keep text and quote filtering local to this dispatch.
   const extractedContent: ReturnType<typeof extractMessageContent> = collectionResult
     ? { text: QUESTION_COLLECTION_PROMPT, messageType: "text" }
     : { ...extractMessageContent(data) };
   if (!extractedContent.text) {
     return;
+  }
+
+  const isDirect = data.conversationType === "1";
+  const isGroup = !isDirect;
+  const quoteMode = isDirect ? "all" : (dingtalkConfig.contextVisibility ?? "all");
+  // In restricted groups, keep preview text out of the command and card paths.
+  const previewOnly =
+    isGroup &&
+    extractedContent.messageType === "text" &&
+    !!extractedContent.quoted?.previewText &&
+    !data.text?.content?.trim();
+  if (previewOnly && quoteMode !== "all") {
+    extractedContent.text = "[引用消息]";
   }
 
   // Preserve raw inbound text before any rewriting (e.g., sub-agent context hint)
@@ -696,8 +639,6 @@ async function handleDingTalkMessageInner(params: HandleDingTalkMessageParams): 
     extractedContent.text = contextHint + cleanText;
   }
 
-  const isDirect = data.conversationType === "1";
-  const isGroup = !isDirect;
   const senderOriginalId = (data.senderId || "").trim();
   const senderStaffId = (data.senderStaffId || "").trim();
   const senderId = senderStaffId || senderOriginalId;
@@ -1101,7 +1042,7 @@ async function handleDingTalkMessageInner(params: HandleDingTalkMessageParams): 
   }
 
   const journalTTLDays = dingtalkConfig.journalTTLDays ?? DEFAULT_MESSAGE_CONTEXT_TTL_DAYS;
-  const quotedRef = buildInboundQuotedRef(data, extractedContent);
+  let quotedRef = buildInboundQuotedRef(data, extractedContent);
   const replyQuotedRef = createReplyQuotedRef(data.msgId);
   const content = extractedContent;
   const mentionUserIds = [
@@ -1351,7 +1292,8 @@ async function handleDingTalkMessageInner(params: HandleDingTalkMessageParams): 
         conversationId: groupId,
         msgId: data.msgId,
         messageType: content.messageType,
-        text: content.text,
+        // Never cache a quoted preview as the current sender's own words.
+        text: previewOnly ? "[引用消息]" : content.text,
         quotedRef,
         senderId,
         senderName,
@@ -1493,36 +1435,54 @@ async function handleDingTalkMessageInner(params: HandleDingTalkMessageParams): 
       }
     }
 
-    const quotedRecord = resolveQuotedRecord({
+    let quotedRecord = resolveQuotedRecord({
       storePath: accountStorePath,
       accountId,
-      conversationId: data.conversationId,
+      conversationId: groupId,
       quotedRef,
       log,
     });
-    const quotedRuntimeContext = filterQuotedRuntimeContext({
-      context: resolveQuotedRuntimeContext({
-        storePath: accountStorePath,
-        accountId,
-        conversationId: data.conversationId,
-        quotedRef,
-        firstRecord: quotedRecord,
-        firstPreview:
-          content.quoted?.previewText || content.quoted?.previewMessageType
-            ? {
-                text: content.quoted.previewText,
-                messageType: content.quoted.previewMessageType,
-                senderId: content.quoted.previewSenderId,
-              }
-            : undefined,
-        log,
-      }),
-      config: dingtalkConfig,
-      isDirect,
-      groupId,
-      quotedSenderId: quotedRecord?.senderId || content.quoted?.previewSenderId,
-      currentSenderId: senderId,
-      currentSenderOriginalId: senderOriginalId,
+    const quoteAllow =
+      quoteMode === "all" || (!quotedRef && !content.quoted)
+        ? undefined
+        : normalizeAllowFrom(resolveGroupAllowFrom(dingtalkConfig, groupId));
+    const isQuotedSenderAllowed = (id?: string): boolean => {
+      if (!quoteAllow) {
+        return true;
+      }
+      const rawId = id?.trim();
+      if (!rawId) {
+        return false;
+      }
+      const quotedSenderId = rawId === senderOriginalId ? senderId : rawId;
+      return isSenderAllowed({ allow: quoteAllow, senderId: quotedSenderId });
+    };
+
+    // Both the event preview and the cached record can independently restore media.
+    if (
+      quoteMode === "allowlist" &&
+      !isQuotedSenderAllowed(quotedRecord?.senderId || content.quoted?.previewSenderId)
+    ) {
+      quotedRef = undefined;
+      quotedRecord = null;
+      content.quoted = undefined;
+    }
+    const quotedRuntimeContext = resolveQuotedRuntimeContext({
+      storePath: accountStorePath,
+      accountId,
+      conversationId: groupId,
+      quotedRef,
+      firstRecord: quotedRecord,
+      firstPreview:
+        content.quoted?.previewText || content.quoted?.previewMessageType
+          ? {
+              text: content.quoted.previewText,
+              messageType: content.quoted.previewMessageType,
+              senderId: content.quoted.previewSenderId,
+            }
+          : undefined,
+      isChainSenderAllowed: isQuotedSenderAllowed,
+      log,
     });
 
     // Try downloading a quoted file from cached downloadCode/spaceId+fileId.
@@ -1579,6 +1539,7 @@ async function handleDingTalkMessageInner(params: HandleDingTalkMessageParams): 
       return media;
     };
 
+    const hasOwnMedia = !!mediaPath;
     // Quoted multi-image richText: recover all cached downloadCodes.
     // Placed before the single-image/ file/ doc-card paths so that the
     // !mediaPath guard prevents those paths from downloading only the first image.
@@ -1838,7 +1799,8 @@ async function handleDingTalkMessageInner(params: HandleDingTalkMessageParams): 
           mimeType: mediaType,
           fileName: attachmentContextFileName || data.content?.fileName,
         });
-        if (extracted?.text) {
+        // Without an original message ID, never attribute a group quote to its replier.
+        if (extracted?.text && (isDirect || hasOwnMedia || attachmentContextMsgId !== data.msgId)) {
           upsertInboundMessageContext({
             storePath: accountStorePath,
             accountId,
@@ -1853,6 +1815,8 @@ async function handleDingTalkMessageInner(params: HandleDingTalkMessageParams): 
             ttlMs: ttlDaysToMs(journalTTLDays),
             topic: null,
           });
+        }
+        if (extracted?.text) {
           attachmentExtractedText = `${ATTACHMENT_TEXT_PREFIX}\n${extracted.text}`;
         }
       } catch (err: any) {

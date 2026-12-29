@@ -96,7 +96,7 @@
           "contextVisibility": {
             "type": "string",
             "enum": ["all", "allowlist", "allowlist_quote"],
-            "description": "Host-level context filtering before prompts are sent to the runtime. allowlist_quote is the safest advanced mode when only explicit quote or reply context should remain visible."
+            "description": "Filter group quotes and their attachments by groupAllowFrom. The default is all. allowlist_quote exempts the explicit quote and checks earlier messages."
           },
           "mediaUrlAllowlist": {
             "type": "array",
@@ -494,7 +494,7 @@
                 "contextVisibility": {
                   "type": "string",
                   "enum": ["all", "allowlist", "allowlist_quote"],
-                  "description": "Host-level context filtering before prompts are sent to the runtime. allowlist_quote is the safest advanced mode when only explicit quote or reply context should remain visible."
+                  "description": "Filter group quotes and their attachments by groupAllowFrom. Inherits the channel setting. allowlist_quote exempts the explicit quote and checks earlier messages."
                 },
                 "mediaUrlAllowlist": {
                   "type": "array",
@@ -873,7 +873,7 @@
         },
         "contextVisibility": {
           "label": "Context Visibility",
-          "help": "Host-level context filtering. allowlist_quote is the safest advanced mode when you only want explicit quote/reply context."
+          "help": "Use allowlist to check group quotes against groupAllowFrom. allowlist_quote always keeps the explicit quote and its attachments. Both modes stop at the first blocked earlier group member."
         },
         "mediaUrlAllowlist": {
           "label": "Media URL Allowlist",
