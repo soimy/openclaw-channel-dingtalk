@@ -5,6 +5,7 @@ import type {
   QuotedInfo,
   SendMessageOptions,
 } from "../platform/types";
+import { normalizeValidStaffId } from "../shared/utils";
 
 interface DingTalkDocMeta {
   spaceId: string;
@@ -596,15 +597,6 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
   // 提取通过 @picker 选中的真实用户的 dingtalkId
   // 这些是真实钉钉用户，不包含 agent 名（如 @frontend）
   const atUserDingtalkIds = data.atUsers?.map((u) => u.dingtalkId).filter(Boolean);
-  const hasControlOrLineSeparator = (raw: string): boolean => {
-    for (let i = 0; i < raw.length; i += 1) {
-      const code = raw.charCodeAt(i);
-      if (code <= 0x1f || code === 0x7f || code === 0x2028 || code === 0x2029) {
-        return true;
-      }
-    }
-    return false;
-  };
   const atUserIdentitiesSeen = new Set<string>();
   const rawAtUserIdentities: Array<{ dingtalkId: string; staffId?: string }> = [];
   for (const u of data.atUsers || []) {
@@ -612,9 +604,7 @@ export function extractMessageContent(data: DingTalkInboundMessage): MessageCont
     if (!dingtalkId) {
       continue;
     }
-    const rawStaffId = typeof u?.staffId === "string" ? u.staffId : "";
-    const trimmedStaffId = hasControlOrLineSeparator(rawStaffId) ? "" : rawStaffId.trim();
-    const staffId = trimmedStaffId.length > 0 && trimmedStaffId.length <= 128 ? trimmedStaffId : "";
+    const staffId = normalizeValidStaffId(u?.staffId) ?? "";
     const pairKey = `${dingtalkId}\0${staffId}`;
     if (atUserIdentitiesSeen.has(pairKey)) {
       continue;
