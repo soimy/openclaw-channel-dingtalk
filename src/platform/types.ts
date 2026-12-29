@@ -330,6 +330,7 @@ export interface DingTalkInboundMessage {
    */
   atUsers?: Array<{
     dingtalkId: string;
+    staffId?: string;
   }>;
   text?: {
     content: string;
@@ -488,6 +489,10 @@ export interface MessageContent {
    * - 注意：无法将 dingtalkId 映射到具体名字，因为 webhook 不提供此映射
    */
   atUserDingtalkIds?: string[];
+  /** Structured staffIds from webhook/stream atUsers payload when provided by DingTalk. */
+  atUserStaffIds?: string[];
+  /** Per-record { dingtalkId, staffId } pairings preserved from webhook/stream atUsers. */
+  atUserIdentities?: Array<{ dingtalkId: string; staffId?: string }>;
 }
 
 /**
