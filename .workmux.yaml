@@ -1,0 +1,12 @@
+agent: codex
+base_branch: main
+worktree_dir: .worktrees
+
+post_create:
+  - pnpm install --frozen-lockfile
+
+panes:
+  - command: <agent>
+    focus: true
+  - split: vertical
+    percentage: 25
