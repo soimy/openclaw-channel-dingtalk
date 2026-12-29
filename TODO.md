@@ -203,8 +203,8 @@
   - [x] [#401 fix: fallback to quoted previewText when reply text is empty](https://github.com/soimy/openclaw-channel-dingtalk/pull/401)（状态：合并）
 - [ ] （拟完成，请评估）跟进 `#525` 的 chatRecord 明细解析补强：已合并并覆盖 `chatRecord/records/messages` 三种别名、summary-only 平台边界与注释说明，待做一次引用消息 / chatRecord / 转发记录集中回归
   - [x] [#525 Handle detailed DingTalk chatRecord payloads](https://github.com/soimy/openclaw-channel-dingtalk/pull/525)（状态：合并）
-- [ ] 跟进 `#515` 的群聊引用可见性，真机复核名单变更后的多层引用、空正文和引用附件
-  - [ ] [#515 fix(inbound): trim blocked quoted chain context](https://github.com/soimy/openclaw-channel-dingtalk/pull/515)（草稿，已补自动化回归，待真机验证）
+- [x] 完成 `#515` 群聊引用可见性验收。单人真机验证覆盖两种引用策略、多层截断、空正文、图片和文件引用，跨成员名单变更由自动化回归覆盖。
+  - [ ] 合并 [#515 fix(inbound): trim blocked quoted chain context](https://github.com/soimy/openclaw-channel-dingtalk/pull/515)
 
 ### 6. 建立 Issue 提交标准化
 任务：
