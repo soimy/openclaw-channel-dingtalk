@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DingTalkConfigSchema } from "../../src/platform/config-schema";
 import { setDingTalkRuntime } from "../../src/platform/runtime";
 import {
   upsertObservedGroupTarget,
@@ -106,6 +107,33 @@ describe("channel config + status helpers", () => {
     const custom = plugin.config.resolveAccount(cfg, "custom");
     expect(custom.config.dmPolicy).toBe("open");
     expect(custom.config.messageType).toBe("card");
+  });
+
+  it.each([
+    ["OpenClaw manifest", plugin.configSchema.runtime],
+    ["Zod", DingTalkConfigSchema],
+  ] as const)("inherits access policies after %s applies defaults", (_, schema) => {
+    expect(schema.safeParse({})).toMatchObject({
+      success: true, data: { dmPolicy: "open", groupPolicy: "open" },
+    });
+    const inherited = { dmPolicy: "pairing", groupPolicy: "allowlist" };
+    const parsed = schema.safeParse({
+      ...inherited,
+      accounts: {
+        default: {},
+        team: {},
+        direct: { dmPolicy: "open" },
+        groups: { groupPolicy: "disabled" },
+      },
+    });
+    expect(parsed.success).toBe(true);
+    const cfg = { channels: { dingtalk: parsed.data } };
+    const account = plugin.config.resolveAccount(cfg, "team");
+    expect(account.config).toMatchObject(inherited);
+    expect(plugin.security.resolveDmPolicy({ account }).policy).toBe("pairing");
+    expect(plugin.config.resolveAccount(cfg, "default").config).toMatchObject(inherited);
+    expect(plugin.config.resolveAccount(cfg, "direct").config).toMatchObject({ ...inherited, dmPolicy: "open" });
+    expect(plugin.config.resolveAccount(cfg, "groups").config).toMatchObject({ ...inherited, groupPolicy: "disabled" });
   });
 
   it("validates outbound resolveTarget and messaging/security helpers", () => {

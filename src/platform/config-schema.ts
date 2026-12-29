@@ -80,10 +80,10 @@ const DingTalkAccountConfigShape = {
   clientSecret: buildSecretInputSchema().optional(),
 
   /** Direct-message access policy: open, pairing, or allowlist. */
-  dmPolicy: z.enum(["open", "pairing", "allowlist"]).optional().default("open"),
+  dmPolicy: z.enum(["open", "pairing", "allowlist"]).optional(),
 
   /** Group-message access policy: open, allowlist, or disabled. */
-  groupPolicy: z.enum(["open", "allowlist", "disabled"]).optional().default("open"),
+  groupPolicy: z.enum(["open", "allowlist", "disabled"]).optional(),
 
   /** User IDs allowed when `dmPolicy` is `allowlist`. */
   allowFrom: z.array(z.string()).optional(),
@@ -286,6 +286,9 @@ const DingTalkAccountConfigSchema = z.object(DingTalkAccountConfigShape);
  * Mirrors the structure needed for proper control-ui rendering
  */
 export const DingTalkConfigSchema: z.ZodTypeAny = DingTalkAccountConfigSchema.extend({
+  // Account-level defaults would override the channel's access policies during merging.
+  dmPolicy: DingTalkAccountConfigShape.dmPolicy.default("open"),
+  groupPolicy: DingTalkAccountConfigShape.groupPolicy.default("open"),
   /** Multi-account configuration */
   accounts: z.record(z.string(), DingTalkAccountConfigSchema.optional()).optional(),
 }).superRefine((config, ctx) => {

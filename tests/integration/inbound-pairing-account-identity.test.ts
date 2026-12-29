@@ -16,6 +16,7 @@ import {
   beforeEachInboundHandlerCard,
   mockedUpsertInboundMessageContext,
 } from "../unit/fixtures/inbound-handler-card";
+import { dingtalkPlugin } from "../../src/channel";
 import { handleDingTalkMessage } from "../../src/gateway/inbound-handler";
 import { resetPairingChallengeDeliveryForTest } from "../../src/gateway/pairing-challenge-delivery";
 
@@ -102,6 +103,27 @@ async function expectIdentityRejected(pattern = /account.*pairing identity/i) {
 }
 
 describe("real SDK pairing account identities", () => {
+  it("enforces inherited DM and group policies before routing a named account", async () => {
+    const parsed = dingtalkPlugin.configSchema!.runtime!.safeParse({
+      dmPolicy: "pairing",
+      groupPolicy: "disabled",
+      accounts: { primary: { clientId: "test-id", clientSecret: "test-secret" } },
+    });
+    if (!parsed.success) throw new Error("Expected valid DingTalk account settings");
+    params.cfg = { channels: { dingtalk: parsed.data } };
+    params.dingtalkConfig = dingtalkPlugin.config.resolveAccount(params.cfg, "primary").config;
+    await handleDingTalkMessage(params);
+    expect(runtime.channel.reply.dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
+    expect(shared.sendBySessionMock).toHaveBeenCalledWith(
+      expect.anything(), params.sessionWebhook, expect.stringContaining("Pairing code"), expect.anything(),
+    );
+    shared.sendBySessionMock.mockClear();
+    params.data.conversationType = "2";
+    params.data.msgId = "group-disabled";
+    await handleDingTalkMessage(params);
+    expectNoDispatch();
+  });
+
   it("delivers pre-existing pending requests once per process without granting access", async () => {
     configure(["primary"]);
     const pending = await upsertChannelPairingRequest({ channel: "dingtalk", accountId: "primary", id: "staff-1", env });

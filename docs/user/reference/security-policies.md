@@ -18,7 +18,9 @@
 | `learningAllowManualGlobalRules` | 关闭 | 允许写入 owner 的 account 级规则，并让其注入 prompt、强制精确回复（绕过模型）；关闭时 `/learn global` 直接被拒 | 保持关闭；改用显式作用域的 `/learn targets`、`/learn target-set apply` |
 | `mediaUrlAllowlist` | 未配置 | 远程媒体下载范围（默认已拒绝内网与本地地址） | 需要时才显式配置 |
 
-插件的 manifest（`openclaw.plugin.json`）为上述字段声明了 `default`，因此即使不阅读源码，也能从元数据读出默认状态。
+表中列出的是频道级默认值。多账号配置中，`channels.dingtalk.accounts.<id>` 逐项继承频道的 `dmPolicy` 和 `groupPolicy`。例如，频道要求私聊配对，某个账号只设置了 `groupPolicy: "disabled"`，该账号的私聊仍需配对。
+
+升级时请检查账号配置中是否已写入 `"open"`。显式填写的值会覆盖频道策略。要恢复继承，请删除对应的账号级字段，并确认频道级策略符合预期。两级都未设置时，该项默认为 `open`。
 
 > **升级注意（破坏性变更）**：`gatewayCapabilities.tools.docs` / `tools.proactiveSend` 的默认值由 `true` 改为 `false`。升级后如需继续使用 docs 或主动发送 RPC，必须显式开启对应开关；`dingtalk-connector.status` 与 `probe` 不受影响。
 
@@ -65,7 +67,7 @@ openclaw pairing approve dingtalk <code> --account <accountId>
 
 单账号默认 `<accountId>` 为 `default`；多账号使用 `channels.dingtalk.accounts` 中对应的账号 ID。请求和批准均按渠道、账号隔离，不跨账号或渠道复用；同一账号内不同 agent / session 使用相同准入规则。插件准入检查不会修改 owner 配置，owner 控制仍由 `commands.ownerAllowFrom` 决定。私聊配对名单不放宽群聊策略，也不用于 `dmPolicy: "allowlist"`。
 
-**宿主审批注意**：OpenClaw 的 `pairing approve` CLI 在 `commands.ownerAllowFrom` 为空时，会将首位获批用户写入 owner 名单，这是宿主既有的 owner 初始化行为。管理员应在审批前确认 owner 配置；若只想批准普通私聊用户，应先配置正确的 owner 名单。插件不会覆盖这项宿主行为。
+**审批前请核对宿主版本和 owner 名单。** 当 `commands.ownerAllowFrom` 为空时，OpenClaw 2026.8.1 的 `pairing approve` 会将首位获批用户写入 owner 名单，2026.12.16 则仅在指定 `--owner` 时执行此操作。可用 `openclaw pairing approve --help` 核对本机选项。若只想批准普通私聊用户，请先配置正确的 owner 名单，审批时不要加 `--owner`。
 
 显式 `allowFrom` 与当前账号批准名单取并集，沿用现有用户 ID 前缀及大小写匹配规则。`allowFrom: ["*"]` 表示管理员主动开放所有私聊来源，会免除逐用户配对；需要审批新用户时不要配置 `*`。
 
